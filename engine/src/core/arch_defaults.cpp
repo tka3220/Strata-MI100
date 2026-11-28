@@ -433,6 +433,10 @@ std::vector<std::pair<std::string, std::string>> gfx908_default_env(const char* 
         {"STRATA_PARK_ASYNC", "1"}, {"STRATA_PARK_NOFILL", "1"}, {"STRATA_ADAPT_PROMPT_W", "300"},
         {"STRATA_TOPK_WIDE_SCAN", "1"}, {"STRATA_TOPK_REG_MIN_BLOCKS", "0"}, {"STRATA_GDN_AB_LDS", "1"},
         {"STRATA_ROUTE_FAST", "1"},                                            // exact, router 13.0 -> 10.6 us
+        // the CPU prompt share (prefill.cpp; on by default on CUDA, off in this build): chunks up to 3,072 tokens hand the idle CPU pool the
+        // non-resident experts few tokens route to.  Pictures: a 640x480 picture's first token 0.94 -> 0.70 s, 1024x1024 1.77 -> 1.47 s; text
+        // 1,539 tokens 1319 -> 1559 tok/s, 1K prompts 950 -> 1160 tok/s.  Output-changing: KL mean 1.3e-3, top-1 169/170 (CLI, long.tok).
+        {"STRATA_PREFILL_CPU_SHARE", "auto"},
     };
 }
 

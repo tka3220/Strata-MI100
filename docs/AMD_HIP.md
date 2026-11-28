@@ -641,7 +641,7 @@ What setup does differently on an MI100:
 | | MI100 | Why |
 | --- | --- | --- |
 | Engine | The CUDA sources built as HIP through the wave64 compat layer (`-DSTRATA_HIP_GFX906=ON`, gfx908), in `terminal/build-hip-wave64` | the wave32 HIP backend refuses wave64 cards |
-| Speed switches | The engine turns on 36 switches by itself when it sees gfx908 (`src/core/arch_defaults.cpp`, `gfx908_default_env`). `STRATA_GFX908_DEFAULTS=0` turns them off; a switch you set yourself is kept. Some change the output slightly (KL mean 3.6e-4 to 4.3e-4 against the exact path). | measured faster on the MI100 |
+| Speed switches | The engine turns on 37 switches by itself when it sees gfx908 (`src/core/arch_defaults.cpp`, `gfx908_default_env`). `STRATA_GFX908_DEFAULTS=0` turns them off; a switch you set yourself is kept. Some change the output slightly (KL mean 3.6e-4 to 4.3e-4 against the exact path; the CPU prompt share 1.3e-3, top-1 169 of 170). | measured faster on the MI100 |
 | NUMA | The engine starts with a "local allocation" memory policy (`STRATA_LOCAL_MEMPOLICY=0` turns it off) | with `kernel.numa_balancing=1` the GPU driver stopped the engine's queues for 50-740 ms at a time |
 | Drafting | Auto uses the MTP draft layer, not DFlash2 | DFlash2 was slower on the MI100 (decode 78 / 71 / 71 against 92 / 89 / 81 tok/s) |
 | Config | `--prefill 16384` and `--kv-grow` instead of `--prefill auto` and KV streaming | prompt 4K 1840 -> 1909 tok/s |
@@ -649,7 +649,26 @@ What setup does differently on an MI100:
 
 Pictures are on by default and the picture reader runs on the GPU (about 1 GB of VRAM). That leaves fewer experts in VRAM:
 a 4K prompt was about 5% slower (1753 tok/s with pictures on against 1840 with them off). `./setup.sh --setup --vision cpu` (or `none`)
-gives that back.
+gives that back, but the CPU reader is much slower: 2.9 s to the first token for a 640x480 picture and 12 s for 1024x1024,
+against 0.7 s and 1.4 s with the GPU reader.
+
+The time of a picture is mostly the engine reading its tokens, not the reader (about 0.1 s). Picture tokens go to experts
+that are not in VRAM, and they come over PCIe 3.0. So the engine turns on the CPU prompt share on gfx908
+(`STRATA_PREFILL_CPU_SHARE=auto`, on by default on CUDA cards already): the CPU computes the experts few tokens use while
+the GPU does the rest. `STRATA_PREFILL_CPU_SHARE=0` turns it off.
+
+| Request (GPU reader, answer checked each time) | Share off | Share on |
+| --- | --- | --- |
+| 640x480 picture (329 tokens): first token | 0.94 s | 0.65-0.70 s |
+| 1024x1024 picture (1,053 tokens): first token | 1.77 s | 1.40-1.47 s |
+| Text, about 1,150 tokens: prompt | 903-961 tok/s | 1039-1179 tok/s |
+| Text, about 2,900 tokens: prompt | 1502-1634 tok/s | 1530-1618 tok/s |
+| standard-v1 tool calls T1-T4, 10 seeds each | 40 of 40 | 40 of 40 |
+
+Tried and not kept for pictures: `STRATA_PF_FEWROWS=1` (no change), other `STRATA_I8_FEWROWS` limits (0, 16, 32: slower),
+a fixed share (0.5, 0.8, 1: no better than `auto`), and an on-demand reader (`"elastic"`): it needs `--vram-elastic`,
+whose segmented expert cache is CUDA only. ROCm 7.2 has the virtual memory calls, but on the MI100 an unmapped and released
+segment gives its VRAM back only when its own address range is freed, so the one-range design does not carry over as is.
 
 > **Measured on:** one Instinct MI100 32 GB (power cap 290 W), Xeon Silver 4210, PCIe 3.0, Rocky Linux 8, ROCm 7.2,
 > Qwen3.8-Flash-Next IQ3_XXS. Full numbers and the comparison with the RTX 3090 and RTX 4090:
