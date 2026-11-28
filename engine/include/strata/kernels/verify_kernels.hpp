@@ -191,6 +191,12 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
 /// row_top_prob over 8 blocks a row, each computing 4 of its 32 warps' sums, the row's last block adding the 32 in
 /// order: bitwise row_top_prob.  `scratch`: row_top_prob_scratch_bytes(n_rows), zero before the first launch.
 uint64_t row_top_prob_scratch_bytes(int n_rows);
+/// STRATA_DRAFT_PICK=1 (opt-in): the argmax of each row (bitwise sampler_greedy's pick) and, when `probs` is given, the
+/// picked token's softmax probability, in one launch of many blocks a row.  `scratch`: pick_rows_scratch_bytes(n_rows),
+/// zero before the first launch.
+uint64_t pick_rows_scratch_bytes(int n_rows);
+void pick_rows(const float* logits, int n_rows, int n, int32_t* ids, float* probs, void* scratch, void* stream);
+bool draft_pick_on();
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,
                         void* stream);
 /// #879 guard: flags[t * kNonfiniteBlocks + b] = 1 when slice b of row t (n floats a row) holds a NaN or an infinity,

@@ -38,6 +38,8 @@
 #include <type_traits>
 
 namespace strata::kernels {
+int iq3s_x_tpr(int K, int N, int nc);
+void iq3s_x_launch(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols, cudaStream_t s);
 namespace {
 
 void check(const char* what) {
@@ -53,6 +55,15 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+// gfx908: an IQ block's integer sum times its small scale with v_mul_i32_i24 (full rate) instead of v_mul_lo_u32
+// (quarter rate).  Both factors fit 24 signed bits (|sum| < 2^19, scale < 64), so the product is the same integer.
+__device__ __forceinline__ int imul_s(int a, int b) {
+#if defined(__gfx908__)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif
+}
 __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
     const uint32_t s = v ^ p << 7;
@@ -131,7 +142,7 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
     }
     const int ls = aux32 >> 27 | 1;
-    sumi = sumi * ls / 8;
+    sumi = imul_s(sumi, ls) / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -162,7 +173,7 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const int sumi = (imul_s(sumi0, ls0) + imul_s(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -195,7 +206,7 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const int sumi = (imul_s(sumi0, ls0) + imul_s(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -221,7 +232,7 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
     const int ls = aux32 >> 28;
-    sumi = (ls * sumi + sumi / 2) / 2;
+    sumi = (imul_s(ls, sumi) + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -248,7 +259,7 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
-    sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi = imul_s(sumi, 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F));
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -929,6 +940,16 @@ __device__ __forceinline__ void iq_sync_lds() {
 }
 
 template<> inline constexpr bool kSplit<16> = true;
+// gfx908: the byte-sign step of the IQ2 Splits without __vcmpne4 / __vsub4 (word-op emulations on this target) or the
+// quarter-rate `* 0x01010101` of unpack_ksigns.  m = the sign nibble as 0x00/0xff bytes (nib_mask); (g ^ m) + (m & 1s)
+// negates the masked bytes.  The IQ2 grid bytes are 8, 25 or 43 (never 0), so no byte carries: the same words.
+__device__ __forceinline__ int iq2_sign_nib(uint32_t g, uint32_t nib) {
+    const uint32_t b = __umul24(nib & 0xFu, 0x204081u) & 0x01010101u;
+    uint32_t t = b << 8;
+    asm("" : "+v"(t));
+    const uint32_t m = t - b;
+    return (int) ((g ^ m) + b);
+}
 template<> struct Split<16> {   // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
     template<bool STAGE_GRID = false>
@@ -944,11 +965,17 @@ template<> struct Split<16> {   // IQ2_XXS
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint2 grid_pos = grid_lut[aux8[k0 / 2]];
+#if defined(__gfx908__)
+            const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
+            r.g[k0 + 0] = iq2_sign_nib(grid_pos.x, sg);
+            r.g[k0 + 1] = iq2_sign_nib(grid_pos.y, sg >> 4);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[k0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             r.g[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         r.ls = aux32 >> 27 | 1;
         r.dw = __half2float(bq2->d);
@@ -958,7 +985,7 @@ template<> struct Split<16> {   // IQ2_XXS
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
-        sumi = sumi * r.ls / 8;
+        sumi = imul_s(sumi, r.ls) / 8;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
         return d * sumi;
     }
@@ -968,7 +995,7 @@ template<> struct Split<16> {   // IQ2_XXS
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
-        sumi = sumi * r.ls / 8;
+        sumi = imul_s(sumi, r.ls) / 8;
         const float d = r.dw * d8;
         return d * sumi;
     }
@@ -982,7 +1009,7 @@ struct SplitLs2 {
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi0);
 #pragma unroll
         for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi1);
-        const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
+        const int sumi = (imul_s(sumi0, r.ls0) + imul_s(sumi1, r.ls1) + (sumi0 + sumi1) / 2) / 4;
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
         return d * sumi;
     }
@@ -992,7 +1019,7 @@ struct SplitLs2 {
         for (int j = 0; j < 4; ++j) sumi0 = ggml_cuda_dp4a(r.g[j], u[j], sumi0);
 #pragma unroll
         for (int j = 4; j < 8; ++j) sumi1 = ggml_cuda_dp4a(r.g[j], u[j], sumi1);
-        const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
+        const int sumi = (imul_s(sumi0, r.ls0) + imul_s(sumi1, r.ls1) + (sumi0 + sumi1) / 2) / 4;
         const float d = r.dw * d8;
         return d * sumi;
     }
@@ -1013,11 +1040,17 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
+#if defined(__gfx908__)
+            const uint32_t v = q2[l0 / 2] >> 9, sg = v | ((__popc(v) & 1) << 7);
+            r.g[l0 + 0] = iq2_sign_nib(grid_pos.x, sg);
+            r.g[l0 + 1] = iq2_sign_nib(grid_pos.y, sg >> 4);
+#else
             const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         r.dw = __half2float(bq2->d);
         return r;
@@ -1042,10 +1075,15 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int* grid_pos = (const int*) (grid_lut + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+#if defined(__gfx908__)
+            r.g[l0 + 0] = iq2_sign_nib(grid_pos[0], signs_packed_8[l0 / 2]);
+            r.g[l0 + 1] = iq2_sign_nib(grid_pos[1], signs_packed_8[l0 / 2] >> 4);
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
             r.g[l0 + 0] = __vsub4(grid_pos[0] ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
+#endif
         }
         r.dw = __half2float(bq2->d);
         return r;
@@ -1139,7 +1177,7 @@ template<> struct Split<21> {   // IQ3_S
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], get_int_b4(bq8_1[iqs / 2].qs, j), sumi);
-        sumi *= r.ls;
+        sumi = imul_s(sumi, r.ls);
         const float d = r.dw * __low2float(bq8_1[iqs / 2].ds);
         return d * sumi;
     }
@@ -1147,7 +1185,7 @@ template<> struct Split<21> {   // IQ3_S
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) sumi = ggml_cuda_dp4a(r.g[j], u[j], sumi);
-        sumi *= r.ls;
+        sumi = imul_s(sumi, r.ls);
         const float d = r.dw * d8;
         return d * sumi;
     }
@@ -3518,9 +3556,21 @@ void launch_mmvq_multi_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* 
     }
 }
 
+// ---- STRATA_IQ3S_X=1 (output-changing, MMVX class): the dense IQ3_S GEMV at 2..6 columns with the grid and the columns'
+// q8_1 values in LDS, TPR lanes a row, one 32-value subblock a step decoded once (DW<21>'s exact signs) for all the
+// columns.  Each subblock's float term is DotG's (d_w * d8) * sumi; the subblocks are summed in another order than
+// mmvq_multi_kernel's lane stride and warp_sum, so the output differs in the last bits.
+bool iq3s_x_on() { static const bool v = [] { const char* e = std::getenv("STRATA_IQ3S_X"); return e != nullptr && e[0] == '1'; }(); return v; }
+
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
+    if constexpr (TY == 21) {
+        if (iq3s_x_on() && ncols >= 2 && ncols <= 6 && n_in % 256 == 0 && n_in <= 8192 && iq3s_x_tpr(n_in, n_out, ncols) > 0) {
+            iq3s_x_launch(W, rb, X, y, n_in, n_out, ncols, s);
+            return;
+        }
+    }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     if constexpr (!kSplit<TY>) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
     else if (g_old_kernels || split_off<TY>()) mmvq_kernel<TY><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
@@ -5575,6 +5625,18 @@ constexpr int kExpModeDefault = 0;
 constexpr int kExpFallback = 0;   // ... the CUDA layout (V100, IQ2_XXS gate/up: R2 183 us vs 113)
 constexpr bool kExpLds16 = true;  // IQ2_XXS gate/up in LDS too
 #endif
+// STRATA_EXP_FALLBACK=N: the layout modes 5-8 take for a format without an LDS kernel (default kExpFallback).
+// STRATA_EXP_LDS_DOWN20=0: an IQ4_NL down projection takes that layout too instead of the LDS kernel.
+// MI100 (gfx908, native_expert_bench on the IQ3_XXS pack's layers, 28 groups x 4 entries, bitwise equal): gate/up
+// IQ2_XS 403 -> 157 us and IQ2_XXS 385 -> 147 us with 0 instead of R2, the IQ4_NL down 78 -> 62 us.
+inline int exp_fallback() {
+    static const int f = [] { const char* v = std::getenv("STRATA_EXP_FALLBACK"); return v != nullptr ? std::atoi(v) : kExpFallback; }();
+    return f;
+}
+inline bool exp_lds_down20() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_EXP_LDS_DOWN20"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 #if STRATA_EXP_LAYOUTS
 // ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = the CUDA one above).
 // 1 (W64): a row per 64-lane wavefront - 4x the wavefronts, ~1-2 calls per lane, a 64-lane butterfly.
@@ -5687,6 +5749,129 @@ __global__ void __launch_bounds__(256) native_gu_amd_kernel(const unsigned long 
         }
     }
 }
+// ---- Q20X (STRATA_Q20X=1, opt-in; gfx906 / gfx908 compat build): the decode experts' Q2_0 rows x q8_1 activations with the codes
+// unpacked by plane.  A dword of codes (16 values, 4 a byte) gives four int8x4 vectors (W >> 2i) & 0x03030303 whose bytes are the
+// values 4k + i; each entry's activations are transposed to that order in LDS once (X_i = byte i of the four dwords), so a 64-value
+// block is 16 dp4a and 15 shift/mask ops instead of the per-pair byte permutes of vec_dot_q2_0_q8_1.  The value is code - 1:
+// sumi = sum(code * x) - sum(x), the same integer per 32 values as vec_dot_q2_0_q8_1; the float sums run in another order
+// (d2 * (d8a * sa + d8b * sb) per 64 values, five blocks a lane, then a TPR-lane xor sum), so the bits differ from the
+// default kernels.  Five blocks a lane, BPR / 5 lanes a row: K = 2560 (gate/up, 40 blocks a row) or 640 (down, 10).
+constexpr int Q20X_EC = 4;   // entries a pass (a group's entries are its tokens in this window)
+#ifndef STRATA_Q20X_WAVES
+#define STRATA_Q20X_WAVES 4
+#endif
+template<int BPR, bool GU>
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(STRATA_Q20X_WAVES))) q20x_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                   const int32_t* __restrict__ grp_start,
+                                                   const int32_t* __restrict__ n_groups,
+                                                   const int32_t* __restrict__ ent_map,   // GU: the entry's token; down: its destination row
+                                                   const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                   float* __restrict__ out0, float* __restrict__ out1) {
+    constexpr int TPR = BPR / 5, RPB = 256 / TPR, NG = 4 * BPR, NQ = 2 * BPR;
+    static_assert(BPR % 5 == 0 && 256 % TPR == 0 && (TPR & (TPR - 1)) == 0, "five blocks a lane, a power-of-two lanes a row");
+    __shared__ uint4 sX[Q20X_EC][NG];
+    __shared__ float sD[Q20X_EC][NQ];
+    __shared__ int sS[Q20X_EC][NQ];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int t = threadIdx.x, r = t / TPR, sub = t % TPR;
+    const int row = (int) blockIdx.x * RPB + r;
+    const uint8_t* rowp;
+    size_t orow;
+    float* dst;
+    if constexpr (GU) {
+        const int nff = (int) L.n_ff;
+        const bool up = row >= nff;
+        rowp = blob + (up ? L.up_off : 0) + (size_t) (up ? row - nff : row) * L.gu_row;
+        dst = up ? out1 : out0;
+        orow = (size_t) (up ? row - nff : row);
+    } else {
+        rowp = blob + L.down_off + (size_t) row * L.d_row;
+        dst = out0;
+        orow = (size_t) row;
+    }
+    // this lane's five blocks: codes as 4 x 4 int8x4 planes and the block scale (loaded once, used for every entry)
+    uint32_t w[5][4];
+    float d2[5];
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int blk = sub + TPR * k;
+        const uintptr_t c = (uintptr_t) (rowp + 18 * blk + 2);   // the 16 code bytes
+        const uint32_t* a = (const uint32_t*) (c & ~(uintptr_t) 3);
+        const int sh = (int) (c & 3) * 8;                       // 0 or 16 (rows are 4-byte multiples)
+        const uint32_t dw = sh ? a[0] : a[-1];
+        const uint32_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = sh ? a[4] : 0u;
+        const uint32_t W[4] = {__builtin_amdgcn_alignbit(a1, a0, sh), __builtin_amdgcn_alignbit(a2, a1, sh),
+                               __builtin_amdgcn_alignbit(a3, a2, sh), __builtin_amdgcn_alignbit(a4, a3, sh)};
+        const uint16_t db = (uint16_t) (sh ? (dw & 0xFFFFu) : (dw >> 16));
+        d2[k] = __half2float(__ushort_as_half(db));
+#pragma unroll
+        for (int q = 0; q < 4; ++q) w[k][q] = W[q];
+    }
+    for (int c0 = e0; c0 < e1; c0 += Q20X_EC) {
+        const int ne = min(Q20X_EC, e1 - c0);
+        __syncthreads();
+        for (int i = t; i < ne * NG; i += 256) {   // transpose each 16-value group: X_i byte k = byte i of dword k
+            const int e = i / NG, gi = i % NG;
+            const size_t xr = GU ? (size_t) ent_map[c0 + e] : (size_t) (c0 + e);
+            const uint32_t* u = (const uint32_t*) xq[xr * NQ + gi / 2].qs + 4 * (gi & 1);
+            const uint32_t u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
+            uint4 X;
+            X.x = __builtin_amdgcn_perm(u1, u0, 0x0C0C0400u) | __builtin_amdgcn_perm(u3, u2, 0x04000C0Cu);
+            X.y = __builtin_amdgcn_perm(u1, u0, 0x0C0C0501u) | __builtin_amdgcn_perm(u3, u2, 0x05010C0Cu);
+            X.z = __builtin_amdgcn_perm(u1, u0, 0x0C0C0602u) | __builtin_amdgcn_perm(u3, u2, 0x06020C0Cu);
+            X.w = __builtin_amdgcn_perm(u1, u0, 0x0C0C0703u) | __builtin_amdgcn_perm(u3, u2, 0x07030C0Cu);
+            sX[e][gi] = X;
+        }
+        for (int i = t; i < ne * NQ; i += 256) {   // each q8_1 block's d and the sum of its 32 values
+            const int e = i / NQ, qi = i % NQ;
+            const size_t xr = GU ? (size_t) ent_map[c0 + e] : (size_t) (c0 + e);
+            const block_q8_1& b = xq[xr * NQ + qi];
+            const uint32_t* u = (const uint32_t*) b.qs;
+            int sm = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sm = ggml_cuda_dp4a((int) u[j], 0x01010101, sm);
+            sS[e][qi] = sm;
+            sD[e][qi] = __low2float(b.ds);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int e = 0; e < ne; ++e) {   // one entry at a time: the five blocks' planes are rebuilt (12 ops a block), not kept
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 5; ++k) {
+                const int blk = sub + TPR * k;
+                int sa = 0, sb = 0;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint4 X = sX[e][4 * blk + q];
+                    const uint32_t W = w[k][q];
+                    int& sm = q < 2 ? sa : sb;
+                    sm = ggml_cuda_dp4a((int) (W & 0x03030303u), (int) X.x, sm);
+                    sm = ggml_cuda_dp4a((int) ((W >> 2) & 0x03030303u), (int) X.y, sm);
+                    sm = ggml_cuda_dp4a((int) ((W >> 4) & 0x03030303u), (int) X.z, sm);
+                    sm = ggml_cuda_dp4a((int) ((W >> 6) & 0x03030303u), (int) X.w, sm);
+                }
+                sa -= sS[e][2 * blk];
+                sb -= sS[e][2 * blk + 1];
+                acc = fmaf(d2[k], fmaf(sD[e][2 * blk], (float) sa, sD[e][2 * blk + 1] * (float) sb), acc);
+            }
+#pragma unroll
+            for (int m = TPR / 2; m > 0; m >>= 1) acc += __shfl_xor(acc, m, 64);
+            if (sub == 0) {
+                if constexpr (GU) dst[(size_t) (c0 + e) * L.n_ff + orow] = acc;
+                else dst[(size_t) ent_map[c0 + e] * L.n_embd + orow] = acc;
+            }
+        }
+    }
+}
+static bool q20x_on(const NativeExpertLayout& L) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q20X"); return v != nullptr && v[0] == '1'; }();
+    return on && L.gu_type == 42 && L.d_type == 42 && L.n_embd == 2560 && L.n_ff == 640 && L.gu_row % 4 == 0 && L.d_row % 4 == 0;
+}
 template<int TD, int MODE>
 __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
@@ -5756,7 +5941,17 @@ template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; _
 // dp4a(g ^ m, u) - dp4a(m, u) = sum(s g u) exactly - the same integers, the same floats.
 __device__ __forceinline__ int nib_mask(uint32_t n) {
     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
+#if defined(__gfx908__)
+    // LLVM folds (b << 8) - b into b * 255, a quarter-rate v_mul_lo_u32 (16 of them per gate/up k step); the empty asm
+    // keeps the shift and the subtract - two full-rate ops, the same integer.  MI100, T4 layer: IQ3_S gate/up
+    // 103.8 -> 90.4 us, IQ2_S 98.2 -> 92.8, IQ3_XXS 98.6 -> 91.2; output bitwise unchanged.  (asm volatile: slower,
+    // it fences the scheduler.)
+    uint32_t t = b << 8;
+    asm("" : "+v"(t));
+    return (int) (t - b);
+#else
     return (int) ((b << 8) - b);
+#endif
 }
 template<int TY, int SG> struct DotG;
 template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
@@ -5790,7 +5985,7 @@ template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f
             acc = ggml_cuda_dp4a(grid_h, u1, acc);
         }
     }
-    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const int sumi = (imul_s(sumi0, ls0) + imul_s(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 } };
@@ -5822,7 +6017,7 @@ template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f
         }
     }
     const int ls = aux32 >> 28;
-    sumi = (ls * sumi + sumi / 2) / 2;
+    sumi = (imul_s(ls, sumi) + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 } };
@@ -5855,7 +6050,7 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
             sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
         }
     }
-    sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi = imul_s(sumi, 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F));
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 } };
@@ -5888,7 +6083,7 @@ template<int SG> struct DotG<16, SG> { __device__ static __forceinline__ float f
         }
     }
     const int ls = aux32 >> 27 | 1;
-    sumi = sumi * ls / 8;
+    sumi = imul_s(sumi, ls) / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 } };
@@ -5896,10 +6091,221 @@ template<int SG> struct DotG<16, SG> { __device__ static __forceinline__ float f
 template<int SG> struct DotG<23, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
                                                       const uint32_t*) { return vec_dot_iq4_xs_q8_1(vbq, bq8_1, kbx, iqs); } };
 
+// ---- DW (STRATA_GU_DW=1, mode 7, exact): the weight block decoded once into signed int8 (32 values, 8 ints), then
+// 8 dp4a a token.  A grid byte g is 1..127 and the sign mask m a byte is 0 or 0xff, so (g ^ m) + (m & 0x01010101) is
+// g or -g in every byte with no carry: the same products, the same integer sums (any order: no overflow), the same
+// integer scale arithmetic and floats as DotG - bitwise mode 7, without DotG's per-token grid, mask and correction work.
+template<int TY> struct DW;
+__device__ __forceinline__ int sgn_apply(uint32_t g, int m) { return (int) ((g ^ (uint32_t) m) + ((uint32_t) m & 0x01010101u)); }
+template<> struct DW<18> {
+    int v[8]; int ls; float wd;
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint32_t* grid) {
+        const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
+        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+        const uint8_t* q3 = (const uint8_t*) &q3_packed;
+        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+            v[l0] = sgn_apply(grid[q3[l0]], nib_mask(signs));
+            v[l0 + 1] = sgn_apply(grid[q3[l0 + 1]], nib_mask(signs >> 4));
+        }
+        ls = aux32 >> 28; wd = __half2float(bq3->d);
+    }
+    __device__ __forceinline__ float dot(const block_q8_1* bq8_1, int iqs) const {
+        const int* u = (const int*) bq8_1[iqs / 2].qs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) sumi = ggml_cuda_dp4a(v[l], u[l], sumi);
+        sumi = (imul_s(ls, sumi) + sumi / 2) / 2;
+        const float d = wd * __low2float(bq8_1[iqs / 2].ds);
+        return d * sumi;
+    }
+};
+template<> struct DW<21> {
+    int v[8]; int sc; float wd;
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint32_t* grid) {
+        const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
+        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const int qh = bq3->qh[iqs / 2];
+        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+        const uint8_t* sp = (const uint8_t*) &signs_packed_32;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            v[l0] = sgn_apply(grid[qs[l0] | ((qh << (8 - l0)) & 0x100)], nib_mask(sp[l0 / 2]));
+            v[l0 + 1] = sgn_apply(grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)], nib_mask(sp[l0 / 2] >> 4));
+        }
+        sc = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F); wd = __half2float(bq3->d);
+    }
+    __device__ __forceinline__ float dot(const block_q8_1* bq8_1, int iqs) const {
+        const int* u = (const int*) bq8_1[iqs / 2].qs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) sumi = ggml_cuda_dp4a(v[l], u[l], sumi);
+        sumi *= sc;
+        const float d = wd * __low2float(bq8_1[iqs / 2].ds);
+        return d * sumi;
+    }
+};
+template<> struct DW<22> {
+    int v[8]; int ls0, ls1; float wd;
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint64_t* grid) {
+        const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
+        const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const int qh = bq2->qh[iqs / 2];
+        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+        const uint8_t* sp = (const uint8_t*) &signs_packed_32;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t* gp = (const uint32_t*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+            v[l0] = sgn_apply(gp[0], nib_mask(sp[l0 / 2]));
+            v[l0 + 1] = sgn_apply(gp[1], nib_mask(sp[l0 / 2] >> 4));
+        }
+        ls0 = bq2->scales[iqs / 2] & 0x0F; ls1 = bq2->scales[iqs / 2] >> 4; wd = __half2float(bq2->d);
+    }
+    __device__ __forceinline__ float dot(const block_q8_1* bq8_1, int iqs) const {
+        const int* u = (const int*) bq8_1[iqs / 2].qs;
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) sumi0 = ggml_cuda_dp4a(v[l], u[l], sumi0);
+#pragma unroll
+        for (int l = 4; l < 8; ++l) sumi1 = ggml_cuda_dp4a(v[l], u[l], sumi1);
+        const int sumi = (imul_s(sumi0, ls0) + imul_s(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
+        const float d = wd * __low2float(bq8_1[iqs / 2].ds);
+        return d * sumi;
+    }
+};
+template<> struct DW<16> {
+    int v[8]; int ls; float wd;
+    __device__ __forceinline__ void load(const void* vbq, int kbx, int iqs, const uint64_t* grid) {
+        const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
+        const int q2 = get_int_b2(bq2->qs, iqs);
+        const uint8_t* aux8 = (const uint8_t*) &q2;
+        const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 gp = *(const uint2*) (grid + aux8[k0 / 2]);
+            const uint32_t vv = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = vv | ((__popc(vv) & 1) << 7);
+            v[k0] = sgn_apply(gp.x, nib_mask(sg));
+            v[k0 + 1] = sgn_apply(gp.y, nib_mask(sg >> 4));
+        }
+        ls = aux32 >> 27 | 1; wd = __half2float(bq2->d);
+    }
+    __device__ __forceinline__ float dot(const block_q8_1* bq8_1, int iqs) const {
+        const int* u = (const int*) bq8_1[iqs / 2].qs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) sumi = ggml_cuda_dp4a(v[l], u[l], sumi);
+        sumi = imul_s(sumi, ls) / 8;
+        const float d = wd * __low2float(bq8_1[iqs / 2].ds);
+        return d * sumi;
+    }
+};
+template<int TY> struct HasDW { static constexpr bool v = TY == 16 || TY == 18 || TY == 21 || TY == 22; };
+
+template<int NC, int TPR, int NT>
+__global__ void __launch_bounds__(NT) iq3s_x_kernel(const uint8_t* __restrict__ w, size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                    float* __restrict__ y, int n_in, int n_out) {
+    constexpr int RPB = NT / TPR;
+    __shared__ uint32_t sgrid[512];
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int nb32 = n_in / 32;
+    int8_t* xs = (int8_t*) smem;                          // [NC][n_in]
+    float* xd = (float*) (smem + (size_t) NC * n_in);     // [NC][nb32]
+    float* red = xd + (size_t) NC * nb32;                 // [NC][RPB][TPR]
+    const int t = threadIdx.x;
+    for (int i = t; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
+    for (int i = t; i < NC * nb32; i += NT) {
+        const block_q8_1& b = x[i];
+        const int* q = (const int*) b.qs;
+        int* o = (int*) (xs + (size_t) i * 32);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o[k] = q[k];
+        xd[i] = __low2float(b.ds);
+    }
+    __syncthreads();
+    const int r = t / TPR, sub = t % TPR;
+    const int row = (int) blockIdx.x * RPB + r;
+    const int units = nb32;   // 32-value subblocks: block kbx = u / 8, iqs = 2 (u % 8)
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (r < RPB && row < n_out) {
+        const uint8_t* wr = w + (size_t) row * row_bytes;
+        for (int u = sub; u < units; u += TPR) {
+            const int kbx = u >> 3, iqs = 2 * (u & 7);
+            DW<21> dw;
+            dw.load(wr, kbx, iqs, sgrid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int4* xp = (const int4*) (xs + (size_t) c * n_in + (size_t) u * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                int sumi = ggml_cuda_dp4a(dw.v[0], xa.x, 0);
+                sumi = ggml_cuda_dp4a(dw.v[1], xa.y, sumi); sumi = ggml_cuda_dp4a(dw.v[2], xa.z, sumi); sumi = ggml_cuda_dp4a(dw.v[3], xa.w, sumi);
+                sumi = ggml_cuda_dp4a(dw.v[4], xb.x, sumi); sumi = ggml_cuda_dp4a(dw.v[5], xb.y, sumi); sumi = ggml_cuda_dp4a(dw.v[6], xb.z, sumi); sumi = ggml_cuda_dp4a(dw.v[7], xb.w, sumi);
+                sumi *= dw.sc;
+                const float d = dw.wd * xd[c * nb32 + u];
+                acc[c] += d * sumi;
+            }
+        }
+    }
+    if (r < RPB) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) red[(c * RPB + r) * TPR + sub] = acc[c];
+    }
+    __syncthreads();
+    for (int i = t; i < NC * RPB; i += NT) {
+        const int c = i / RPB, rr = i % RPB;
+        const int orow = (int) blockIdx.x * RPB + rr;
+        if (orow >= n_out) continue;
+        float v = 0.0f;
+        for (int k = 0; k < TPR; ++k) v += red[i * TPR + k];
+        y[(size_t) c * n_out + orow] = v;
+    }
+}
+int iq3s_x_tpr(int K, int N, int nc) {   // STRATA_IQ3S_X_TPR overrides
+    static const int v = [] { const char* e = std::getenv("STRATA_IQ3S_X_TPR"); return e ? std::atoi(e) : -1; }();
+    if (v >= 0) return v;
+    // b6_mmvq_bench, MI100 290 W, 4 columns (mmvq_multi_kernel first): K 2560 N 640 24.6 -> 19.5 us (32), N 2560 30 -> 22 (20),
+    // N 6144 48 -> 33 (20); 2 columns 21 -> 17 / 27 -> 20 / 40 -> 25
+    (void) K; (void) nc;
+    return N <= 1024 ? 32 : 20;
+}
+template<int NC, int TPR>
+void iq3s_x_go(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int NT = 256, RPB = NT / TPR;
+    const size_t sh = (size_t) NC * n_in + (size_t) NC * (n_in / 32) * 4 + (size_t) NC * RPB * TPR * 4;
+    iq3s_x_kernel<NC, TPR, NT><<<(unsigned) ((n_out + RPB - 1) / RPB), NT, sh, s>>>(W, rb, X, y, n_in, n_out);
+}
+template<int NC>
+void iq3s_x_nc(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, cudaStream_t s) {
+    switch (iq3s_x_tpr(n_in, n_out, NC)) {
+        case 2: iq3s_x_go<NC, 2>(W, rb, X, y, n_in, n_out, s); break;
+        case 4: iq3s_x_go<NC, 4>(W, rb, X, y, n_in, n_out, s); break;
+        case 5: iq3s_x_go<NC, 5>(W, rb, X, y, n_in, n_out, s); break;
+        case 10: iq3s_x_go<NC, 10>(W, rb, X, y, n_in, n_out, s); break;
+        case 16: iq3s_x_go<NC, 16>(W, rb, X, y, n_in, n_out, s); break;
+        case 20: iq3s_x_go<NC, 20>(W, rb, X, y, n_in, n_out, s); break;
+        case 32: iq3s_x_go<NC, 32>(W, rb, X, y, n_in, n_out, s); break;
+        default: iq3s_x_go<NC, 8>(W, rb, X, y, n_in, n_out, s); break;
+    }
+}
+void iq3s_x_launch(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    switch (ncols) {
+        case 2: iq3s_x_nc<2>(W, rb, X, y, n_in, n_out, s); break;
+        case 3: iq3s_x_nc<3>(W, rb, X, y, n_in, n_out, s); break;
+        case 4: iq3s_x_nc<4>(W, rb, X, y, n_in, n_out, s); break;
+        case 5: iq3s_x_nc<5>(W, rb, X, y, n_in, n_out, s); break;
+        default: iq3s_x_nc<6>(W, rb, X, y, n_in, n_out, s); break;
+    }
+}
+
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
-template<int TG, int SG, bool TI = false>
+template<int TG, int SG, bool TI = false, int NTMAX = LDS_NT>
 __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
@@ -5928,8 +6334,8 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
         const bool is_up = row >= L.n_ff;
         (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
     };
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += NTMAX) {
+        const int cn = min(NTMAX, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -5950,13 +6356,25 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                     for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
                     for (int k = lane; k < nb * F::ipb; k += 32) {
                         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        if constexpr (SG == 2 && HasDW<TG>::v) {
+                            DW<TG> d0, d1;
+                            d0.load(w0, kbx, iqs, sgrid);
+                            d1.load(w1, kbx, iqs, sgrid);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s0[j] += d0.dot(xk, iqs);
+                                s1[j] += d1.dot(xk, iqs);
+                            }
+                        } else {
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                            const float a = DotG<TG, SG>::f(w0, xk, kbx, iqs, sgrid);
-                            const float b = DotG<TG, SG>::f(w1, xk, kbx, iqs, sgrid);
+                            const float a = DotG<TG, SG == 2 ? 1 : SG>::f(w0, xk, kbx, iqs, sgrid);
+                            const float b = DotG<TG, SG == 2 ? 1 : SG>::f(w1, xk, kbx, iqs, sgrid);
                             s0[j] += a;
                             s1[j] += b;
+                        }
                         }
                     }
 #pragma unroll
@@ -5965,7 +6383,9 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                         if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
                     }
                 };
-                switch (cn) {
+                if constexpr (NTMAX == 1) pass(std::integral_constant<int, 1>{});
+                else if constexpr (NTMAX == 2) { if (cn == 1) pass(std::integral_constant<int, 1>{}); else pass(std::integral_constant<int, 2>{}); }
+                else switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
                     case 3: pass(std::integral_constant<int, 3>{}); break;
@@ -5989,6 +6409,339 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                 if (lane == 0) { put(row0, c0 + j, s0); if (two) put(row1, c0 + j, s1); }
             }
         }
+    }
+}
+
+// STRATA_GU_GX=RB (gfx908 decode, opt-in): native_gu_lds_kernel<TG, 1, true>'s per-(row, entry) sums - the same
+// 32-lane k split, DotG, the same warp_sum - with the activations read from global memory (L1/L2) instead of a
+// 11.5 KB LDS copy, and RB (16/32/64) rows a block.  The LDS copy capped mode 7 at ~4 blocks a CU; here only the grid
+// sits in LDS.  Bitwise mode 7's output (the chunking of entries and rows does not enter a sum).
+template<int TG, int RB, bool GLDS = true>
+__global__ void __launch_bounds__(256) gx_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                    const int32_t* __restrict__ grp_start,
+                                                    const int32_t* __restrict__ n_groups,
+                                                    const int32_t* __restrict__ ent_tok,
+                                                    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                    float* __restrict__ gate, float* __restrict__ up) {
+    using GT = typename GridOf<TG>::T;
+    using F = Fmt<TG>;
+    __shared__ GT sgrid[GLDS ? GridOf<TG>::N : 1];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const GT* gsrc = GridOf<TG>::src();
+    if constexpr (GLDS) {
+        for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
+        __syncthreads();
+    }
+    const GT* grid = GLDS ? sgrid : gsrc;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nrow = 2 * (int) L.n_ff;
+    auto wrow = [&](int row) -> const uint8_t* {
+        const bool is_up = row >= L.n_ff;
+        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+    };
+    auto put = [&](int row, int e, float v) {
+        const bool is_up = row >= L.n_ff;
+        (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
+    };
+#pragma unroll 1
+    for (int p = 0; p < RB / 16; ++p) {
+        const int row0 = blockIdx.x * RB + p * 16 + warp, row1 = row0 + 8;
+        if (row0 >= nrow) break;
+        const bool two = row1 < nrow;
+        const uint8_t* w0 = wrow(row0);
+        const uint8_t* w1 = wrow(two ? row1 : row0);
+        for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+            const int cn = min(LDS_NT, e1 - c0);
+            auto pass = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                const block_q8_1* xr[NTC];
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; xr[j] = xq + (size_t) ent_tok[c0 + j] * xb; }
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = xr[j] + kbx * (F::qk / 32);
+                        const float a = DotG<TG, 1>::f(w0, xk, kbx, iqs, grid);
+                        const float b = DotG<TG, 1>::f(w1, xk, kbx, iqs, grid);
+                        s0[j] += a;
+                        s1[j] += b;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
+                }
+            };
+            switch (cn) {
+                case 1: pass(std::integral_constant<int, 1>{}); break;
+                case 2: pass(std::integral_constant<int, 2>{}); break;
+                case 3: pass(std::integral_constant<int, 3>{}); break;
+                default: pass(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    }
+}
+// ---- GX2 (STRATA_GU_GX=1xx): DotG<TG, 1> with the activation block in registers (XR) and the weight block's
+// byte offset computed once per lane.  The same integer sums (only rearranged address math), the same float steps:
+// d = half(w.d) * low(x.ds); return d * sumi.
+struct XR { int u[8]; float d; };
+__device__ __forceinline__ XR load_xr(const block_q8_1* xk) {
+    XR r;
+    const int* q = (const int*) xk->qs;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r.u[i] = q[i];
+    r.d = __low2float(xk->ds);
+    return r;
+}
+__device__ __forceinline__ uint32_t ld_u32_2(const uint8_t* p) {   // a 2-byte aligned word, as get_int_b2
+    const uint16_t* p16 = (const uint16_t*) p;
+    return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+}
+template<int TG> struct DotR;
+template<> struct DotR<21> {
+    using B = block_iq3_s;
+    __device__ static __forceinline__ float f(const uint8_t* blk, int iqs, const XR& x, const uint32_t* grid) {
+        const B* bq3 = (const B*) blk;
+        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const int qh = bq3->qh[iqs / 2];
+        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int2 grid_pos = make_int2(grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                            grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+            const int u0 = x.u[l0 + 0], u1 = x.u[l0 + 1];
+            const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
+            sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
+            sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
+            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+        }
+        sumi = imul_s(sumi, 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F));
+        const float d = __half2float(bq3->d) * x.d;
+        return d * sumi;
+    }
+};
+template<> struct DotR<22> {
+    using B = block_iq2_s;
+    __device__ static __forceinline__ float f(const uint8_t* blk, int iqs, const XR& x, const uint64_t* grid) {
+        const B* bq2 = (const B*) blk;
+        const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const int qh = bq2->qh[iqs / 2];
+        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+        const int ls0 = bq2->scales[iqs / 2] & 0x0F;
+        const int ls1 = bq2->scales[iqs / 2] >> 4;
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int* grid_pos = (const int*) (grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+            const int u0 = x.u[l0 + 0], u1 = x.u[l0 + 1];
+            int& acc = l0 < 4 ? sumi0 : sumi1;
+            const int m0 = nib_mask(signs_packed_8[l0 / 2]), m1 = nib_mask(signs_packed_8[l0 / 2] >> 4);
+            acc = ggml_cuda_dp4a(grid_pos[0] ^ m0, u0, acc);
+            acc = ggml_cuda_dp4a(grid_pos[1] ^ m1, u1, acc);
+            acc -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+        }
+        const int sumi = (imul_s(sumi0, ls0) + imul_s(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
+        const float d = __half2float(bq2->d) * x.d;
+        return d * sumi;
+    }
+};
+template<> struct DotR<18> {
+    using B = block_iq3_xxs;
+    __device__ static __forceinline__ float f(const uint8_t* blk, int iqs, const XR& x, const uint32_t* grid) {
+        const B* bq3 = (const B*) blk;
+        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+        const uint8_t* q3 = (const uint8_t*) &q3_packed;
+        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+        int sumi = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+            const int u0 = x.u[l0 + 0], u1 = x.u[l0 + 1];
+            const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
+            sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
+            sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
+            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+        }
+        const int ls = aux32 >> 28;
+        sumi = (imul_s(ls, sumi) + sumi / 2) / 2;
+        const float d = __half2float(bq3->d) * x.d;
+        return d * sumi;
+    }
+};
+template<> struct DotR<16> {
+    using B = block_iq2_xxs;
+    __device__ static __forceinline__ float f(const uint8_t* blk, int iqs, const XR& x, const uint64_t* grid) {
+        const B* bq2 = (const B*) blk;
+        const int q2 = get_int_b2(bq2->qs, iqs);
+        const uint8_t* aux8 = (const uint8_t*) &q2;
+        const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+        int sumi = 0;
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 grid_pos = *(const uint2*) (grid + aux8[k0 / 2]);
+            const int u0 = x.u[k0 + 0], u1 = x.u[k0 + 1];
+            const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7F, sg = v | ((__popc(v) & 1) << 7);
+            const int m0 = nib_mask(sg), m1 = nib_mask(sg >> 4);
+            sumi = ggml_cuda_dp4a((int) grid_pos.x ^ m0, u0, sumi);
+            sumi = ggml_cuda_dp4a((int) grid_pos.y ^ m1, u1, sumi);
+            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+        }
+        const int ls = aux32 >> 27 | 1;
+        sumi = imul_s(sumi, ls) / 8;
+        const float d = __half2float(bq2->d) * x.d;
+        return d * sumi;
+    }
+};
+
+// NS: k slots a lane (k = lane, lane + 32, ...; nb * ipb <= 32 * NS).  RB rows a block, row pairs (r, r + 8) per
+// 32-lane group as mode 7.  The group's activations (NTC entries x NS slots) are loaded once per block.
+template<int TG, int RB, int NS>
+__global__ void __launch_bounds__(256) gx2_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                     const int32_t* __restrict__ grp_start,
+                                                     const int32_t* __restrict__ n_groups,
+                                                     const int32_t* __restrict__ ent_tok,
+                                                     const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                     float* __restrict__ gate, float* __restrict__ up) {
+    using GT = typename GridOf<TG>::T;
+    using F = Fmt<TG>;
+    using B = typename DotR<TG>::B;
+    __shared__ GT sgrid[GridOf<TG>::N];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    {
+        const GT* gsrc = GridOf<TG>::src();
+        for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
+    }
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int K = (int) (L.n_embd / F::qk) * F::ipb, xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nrow = 2 * (int) L.n_ff;
+    const int rend = min(nrow, (int) (blockIdx.x + 1) * RB);
+    int woff[NS], iqs[NS], xo[NS];
+#pragma unroll
+    for (int i = 0; i < NS; ++i) {
+        const int k = lane + 32 * i;
+        const int kbx = k / F::ipb;
+        iqs[i] = F::step * (k % F::ipb);
+        woff[i] = kbx * (int) sizeof(B);
+        xo[i] = kbx * (F::qk / 32) + iqs[i] / 2;
+    }
+    __syncthreads();
+    auto wrow = [&](int row) -> const uint8_t* {
+        const bool is_up = row >= L.n_ff;
+        return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row - (int) L.n_ff : row) * L.gu_row;
+    };
+    auto put = [&](int row, int e, float v) {
+        const bool is_up = row >= L.n_ff;
+        (is_up ? up : gate)[(size_t) e * L.n_ff + (is_up ? row - (int) L.n_ff : row)] = v;
+    };
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        auto pass = [&](auto ntc) {
+            constexpr int NTC = decltype(ntc)::value;
+            XR xr[NTC][NS];
+#pragma unroll
+            for (int j = 0; j < NTC; ++j) {
+                const block_q8_1* xe = xq + (size_t) ent_tok[c0 + j] * xb;
+#pragma unroll
+                for (int i = 0; i < NS; ++i)
+                    if (lane + 32 * i < K) xr[j][i] = load_xr(xe + xo[i]);
+            }
+            for (int row0 = (int) blockIdx.x * RB + warp; row0 < rend; row0 += 16) {
+                const int row1 = row0 + 8;
+                const bool two = row1 < rend;
+                const uint8_t* w0 = wrow(row0);
+                const uint8_t* w1 = wrow(two ? row1 : row0);
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+#pragma unroll
+                for (int i = 0; i < NS; ++i) {
+                    if (lane + 32 * i >= K) break;
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float a = DotR<TG>::f(w0 + woff[i], iqs[i], xr[j][i], sgrid);
+                        const float b = DotR<TG>::f(w1 + woff[i], iqs[i], xr[j][i], sgrid);
+                        s0[j] += a;
+                        s1[j] += b;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                    if (lane == 0) { put(row0, c0 + j, a); if (two) put(row1, c0 + j, b); }
+                }
+            }
+        };
+        switch (cn) {
+            case 1: pass(std::integral_constant<int, 1>{}); break;
+            case 2: pass(std::integral_constant<int, 2>{}); break;
+            case 3: pass(std::integral_constant<int, 3>{}); break;
+            default: pass(std::integral_constant<int, 4>{}); break;
+        }
+    }
+}
+
+// STRATA_LDS_NTMAX=1|2 (exact): mode 7's gate/up takes at most this many of a group's entries a pass (default 4).  The
+// 4-entry pass sets the kernel's registers for every group; a window whose groups are mostly single entries runs faster
+// with a lower cap.  The chunking does not enter a (row, entry) sum: bitwise mode 7.
+int lds_ntmax() {
+    static const int v = [] { const char* e = std::getenv("STRATA_LDS_NTMAX"); const int n = e ? std::atoi(e) : 4; return n == 1 || n == 2 ? n : 4; }();
+    return v;
+}
+// STRATA_GU_DW=1 (exact): mode 7's gate/up with DW (above) for IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S
+// STRATA_EXP_LDS16=0|1: IQ2_XXS gate/up through the LDS kernel (default kExpLds16)
+bool exp_lds16() { static const bool v = [] { const char* e = std::getenv("STRATA_EXP_LDS16"); return e ? e[0] == '1' : kExpLds16; }(); return v; }
+bool gu_dw() { static const bool v = [] { const char* e = std::getenv("STRATA_GU_DW"); return e != nullptr && e[0] == '1'; }(); return v; }
+using LdsK = void (*)(const unsigned long long*, const int32_t*, const int32_t*, const int32_t*, const block_q8_1*, NativeExpertLayout, float*, float*);
+template<int TG> LdsK lds7_kernel() {
+    const int n = lds_ntmax();
+    if (gu_dw() && HasDW<TG>::v)
+        return n == 1 ? native_gu_lds_kernel<TG, 2, true, 1> : n == 2 ? native_gu_lds_kernel<TG, 2, true, 2> : native_gu_lds_kernel<TG, 2, true>;
+    return n == 1 ? native_gu_lds_kernel<TG, 1, true, 1> : n == 2 ? native_gu_lds_kernel<TG, 1, true, 2> : native_gu_lds_kernel<TG, 1, true>;
+}
+int gu_gx_rb() {
+    static const int v = [] { const char* s = std::getenv("STRATA_GU_GX"); const int r = s ? std::atoi(s) : 0;
+        return r == 16 || r == 32 || r == 64 || r == -16 || r == -32 || r == -64 || r == 116 || r == 132 || r == 164 || r == 228 ? r : 0; }();
+    return v;
+}
+template<int TG>
+void launch_gx_gu(int rb, const dim3& gy_dim, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                  float* gate, float* up) {
+    if (rb > 100) {   // GX2: RB = rb - 100, 3 k slots a lane (n_embd <= 3 * 32 * qk / ipb)
+        const int r2 = rb - 100;
+        const dim3 g2((unsigned) ((2 * L.n_ff + r2 - 1) / r2), gy_dim.y);
+        if (r2 == 16) gx2_gu_kernel<TG, 16, 3><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else if (r2 == 32) gx2_gu_kernel<TG, 32, 3><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else if (r2 == 64) gx2_gu_kernel<TG, 64, 3><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else gx2_gu_kernel<TG, 128, 3><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        return;
+    }
+    const int r = rb < 0 ? -rb : rb;
+    const dim3 gl((unsigned) ((2 * L.n_ff + r - 1) / r), gy_dim.y);
+    if (rb > 0) {
+        if (r == 16) gx_gu_kernel<TG, 16><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else if (r == 32) gx_gu_kernel<TG, 32><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else gx_gu_kernel<TG, 64><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else {   // negative: the grid read from global memory (no LDS at all)
+        if (r == 16) gx_gu_kernel<TG, 16, false><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else if (r == 32) gx_gu_kernel<TG, 32, false><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else gx_gu_kernel<TG, 64, false><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     }
 }
 
@@ -6058,6 +6811,167 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
             }
         }
     }
+}
+
+// ---- the down rows of an n_ff 640 expert with many lanes a row (opt-in, MI100).  native_down_lds_kernel<42> gives a row 32
+// lanes for its 20 (block, half) items and sums them across the lanes (49.6 us a T4 layer on MI100, latency-bound), and
+// one thread a row (45 registers of row bytes, LDS broadcast of h) was 38 us: each load instruction touched 64 cache lines.
+constexpr int TPR_NFF = 640, TPR_HB = TPR_NFF / 32;
+// STRATA_DOWN_L10=1: Q2_0, ten lanes a row, one block (18 bytes) a lane, so a wave's loads cover 6 rows' contiguous bytes;
+// the lane keeps its block's 64 activations (in the codes' order) in registers, and the ten partial sums meet in LDS.
+// The (block, half) integer sums are vec_dot_q2_0_q8_1's (sum (c-1)x = sum c x - sum x), added in another order: not
+// bitwise.  MI100, T4 layer: 49.6 -> 27.3 us (4 passes of 24 rows a block; 2 passes 29.6, 8 passes 35.8, uncached loads 29.1).
+template<int L10_IT>
+__global__ void __launch_bounds__(256) down_q20_l10_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                           const int32_t* __restrict__ grp_start,
+                                                           const int32_t* __restrict__ n_groups,
+                                                           const int32_t* __restrict__ ent_dst,
+                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                           float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    constexpr int L10_RPB = 24 * L10_IT;   // 4 waves x 6 rows a pass
+    __shared__ float part[L10_RPB][10];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const bool act = lane < 60;
+    const int rr = act ? lane / 10 : 0, b = act ? lane - rr * 10 : 0;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int row0 = (int) blockIdx.x * L10_RPB;
+    const bool odd = (b & 1) != 0;
+#pragma unroll 1
+    for (int e = e0; e < e1; ++e) {
+        int xs[16];
+        float d8[2];
+        int sx[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const block_q8_1& xb = hq[(size_t) e * TPR_HB + 2 * b + h];
+            const int* q = (const int*) xb.qs;
+            int sum = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum = ggml_cuda_dp4a(q[k], 0x01010101, sum);
+            sx[h] = sum;
+            d8[h] = __low2float(xb.ds);
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {   // 16 values: bytes [x0 x4 x8 x12] [x1 x5 x9 x13] ...
+                const uint32_t a0 = (uint32_t) q[4 * w], a1 = (uint32_t) q[4 * w + 1], a2 = (uint32_t) q[4 * w + 2], a3 = (uint32_t) q[4 * w + 3];
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    xs[8 * h + 4 * w + k] = (int) (((a0 >> (8 * k)) & 0xFFu) | (((a1 >> (8 * k)) & 0xFFu) << 8) |
+                                                   (((a2 >> (8 * k)) & 0xFFu) << 16) | (((a3 >> (8 * k)) & 0xFFu) << 24));
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < L10_IT; ++it) {
+            const int lr = it * 24 + wave * 6 + rr, row = row0 + lr;
+            float p = 0.0f;
+            if (act && row < (int) L.n_embd) {
+                const size_t off = L.down_off + (size_t) row * L.d_row + (size_t) (18 * b);   // odd b: 2 bytes into a dword
+                const uint32_t* wp = (const uint32_t*) (blob + (off & ~(size_t) 3));
+                uint32_t v[5];
+#pragma unroll
+                for (int i = 0; i < 5; ++i) v[i] = wp[i];
+                const uint32_t dbits = odd ? (v[0] >> 16) : (v[0] & 0xFFFFu);
+                const float d2 = __half2float(__ushort_as_half((unsigned short) dbits));
+                uint32_t qw[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qw[i] = odd ? v[i + 1] : ((v[i] >> 16) | (v[i + 1] << 16));
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t q0 = qw[2 * h], q1 = qw[2 * h + 1];
+                    int si = ggml_cuda_dp4a((int) (q0 & 0x03030303u), xs[8 * h + 0], 0);
+                    si = ggml_cuda_dp4a((int) ((q0 >> 2) & 0x03030303u), xs[8 * h + 1], si);
+                    si = ggml_cuda_dp4a((int) ((q0 >> 4) & 0x03030303u), xs[8 * h + 2], si);
+                    si = ggml_cuda_dp4a((int) ((q0 >> 6) & 0x03030303u), xs[8 * h + 3], si);
+                    si = ggml_cuda_dp4a((int) (q1 & 0x03030303u), xs[8 * h + 4], si);
+                    si = ggml_cuda_dp4a((int) ((q1 >> 2) & 0x03030303u), xs[8 * h + 5], si);
+                    si = ggml_cuda_dp4a((int) ((q1 >> 4) & 0x03030303u), xs[8 * h + 6], si);
+                    si = ggml_cuda_dp4a((int) ((q1 >> 6) & 0x03030303u), xs[8 * h + 7], si);
+                    p += d2 * d8[h] * (float) (si - sx[h]);
+                }
+            }
+            if (act) part[lr][b] = p;
+        }
+        __syncthreads();
+        if (tid < L10_RPB && row0 + tid < (int) L.n_embd) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 10; ++k) acc += part[tid][k];
+            out[(size_t) ent_dst[e] * L.n_embd + row0 + tid] = acc;
+        }
+        __syncthreads();
+    }
+}
+// STRATA_DOWN_L20=1: IQ4_NL the same way - twenty lanes a row, one 32-value block (18 bytes) a lane, 3 rows a wave; the
+// lane's block of h in registers, the partial sums meeting in LDS.  The block sums are vec_dot_iq4_nl_q8_1's, added in
+// another order: not bitwise native_down_multi_kernel<20>'s.  MI100, T4 layer: 46.7 -> 40.0 us (2 passes of 12 rows a
+// block; 1 pass 44.6, 4 passes 41.0, 8 passes 51.7).
+template<int IT>
+__global__ void __launch_bounds__(256) down_iq4nl_l20_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                             const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups,
+                                                             const int32_t* __restrict__ ent_dst,
+                                                             const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                             float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    constexpr int RPB = 12 * IT;   // 4 waves x 3 rows a pass
+    __shared__ float part[RPB][20];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const bool act = lane < 60;
+    const int rr = act ? lane / 20 : 0, b = act ? lane - rr * 20 : 0;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int row0 = (int) blockIdx.x * RPB;
+    const bool odd = (b & 1) != 0;
+#pragma unroll 1
+    for (int e = e0; e < e1; ++e) {
+        const block_q8_1& xb = hq[(size_t) e * TPR_HB + b];
+        int x[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) x[k] = ((const int*) xb.qs)[k];
+        const float d8 = __low2float(xb.ds);
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int lr = it * 12 + wave * 3 + rr, row = row0 + lr;
+            float p = 0.0f;
+            if (act && row < (int) L.n_embd) {
+                const size_t off = L.down_off + (size_t) row * L.d_row + (size_t) (18 * b);   // odd b: 2 bytes into a dword
+                const uint32_t* wp = (const uint32_t*) (blob + (off & ~(size_t) 3));
+                uint32_t v[5];
+#pragma unroll
+                for (int i = 0; i < 5; ++i) v[i] = wp[i];
+                const uint32_t dbits = odd ? (v[0] >> 16) : (v[0] & 0xFFFFu);
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t q = odd ? v[l + 1] : ((v[l] >> 16) | (v[l + 1] << 16));
+                    const int2 t = get_int_from_table_16((int) q, kvalues_iq4nl);
+                    sumi = ggml_cuda_dp4a(t.x, x[l], sumi);
+                    sumi = ggml_cuda_dp4a(t.y, x[l + 4], sumi);
+                }
+                p = __half2float(__ushort_as_half((unsigned short) dbits)) * d8 * (float) sumi;
+            }
+            if (act) part[lr][b] = p;
+        }
+        __syncthreads();
+        if (tid < RPB && row0 + tid < (int) L.n_embd) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 20; ++k) acc += part[tid][k];
+            out[(size_t) ent_dst[e] * L.n_embd + row0 + tid] = acc;
+        }
+        __syncthreads();
+    }
+}
+inline bool down_l20_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_DOWN_L20"); return e && std::atoi(e) == 1; }();
+    return v;
+}
+inline bool down_l10_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_DOWN_L10"); return e && std::atoi(e) == 1; }();
+    return v;
 }
 
 // ---- 8: mode 7's gate/up with SwiGLU and the q8_1 quantization in the epilogue.  A block takes h rows
@@ -6423,6 +7337,17 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
+#if defined(__HIPCC__)
+    if (L.gu_type == 42 && L.d_type == 42 && tm == 8 && !tm_set) {   // STRATA_Q20H=1 (MI100): the FP16 MFMA tile covers every group size (no variant B)
+        static const bool q20h = [] { const char* e = std::getenv("STRATA_Q20H"); return e != nullptr && e[0] == '1'; }();
+        if (q20h) tm = 4;
+    }
+#endif
+#if defined(__HIPCC__)
+    // STRATA_I8_TILE8=0: an MFMA card keeps the MFMA tile (4) where the pick was variant B, whose dot is dp4a (MI100, IQ3_XXS pack, a 3,999-token
+    // prompt: 1,221 -> 1,354 tok/s, the same output)
+    if (tm == 8 && !tm_set && i8_env_int("STRATA_I8_TILE8", 1) == 0 && i8_mfma_on()) tm = 4;
+#endif
     if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
@@ -6593,7 +7518,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+    const bool fused_gu = !nib_layout(L) && em0 == 8 && ((exp_lds16() && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
@@ -6638,19 +7563,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (g_exp_phase != 2 && !gs_done) {
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
+    const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((exp_lds16() && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
+    if (lds_gu && em0 >= 7 && gu_gx_rb() != 0 && L.gu_type != 23 && (gu_gx_rb() < 100 || (L.n_embd / 256) * 8 <= 96)) {   // STRATA_GU_GX: mode 7's sums, no LDS activations
+        const dim3 gyd(1u, (unsigned) cap_groups);
+        switch (L.gu_type) {
+            case 16: launch_gx_gu<16>(gu_gx_rb(), gyd, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 18: launch_gx_gu<18>(gu_gx_rb(), gyd, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 21: launch_gx_gu<21>(gu_gx_rb(), gyd, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            default: launch_gx_gu<22>(gu_gx_rb(), gyd, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+        }
+    } else
     if (lds_gu) {
         const dim3 gl((unsigned) ((2 * L.n_ff + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         switch (L.gu_type) {
-            case 16: if (em0 >= 7) native_gu_lds_kernel<16, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 18: if (em0 >= 7) native_gu_lds_kernel<18, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 21: if (em0 >= 7) native_gu_lds_kernel<21, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            case 23: if (em0 >= 7) native_gu_lds_kernel<23, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            default: if (em0 >= 7) native_gu_lds_kernel<22, 1, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 16: if (em0 >= 7) lds7_kernel<16>()<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<16, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<16, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 18: if (em0 >= 7) lds7_kernel<18>()<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<18, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<18, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 21: if (em0 >= 7) lds7_kernel<21>()<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<21, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<21, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 23: if (em0 >= 7) lds7_kernel<23>()<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<23, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            default: if (em0 >= 7) lds7_kernel<22>()<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else if (em0 == 6) native_gu_lds_kernel<22, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); else native_gu_lds_kernel<22, 0><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
         }
     } else {
-    const int em = em0 >= 5 ? kExpFallback : em0;
+    const int em = em0 >= 5 ? exp_fallback() : em0;
     const dim3 ggu_amd((unsigned) ((2 * L.n_ff + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
 #define STRATA_GU_AMD(T) \
     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
@@ -6659,6 +7593,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // the AMD layouts cover the IQ packs' gate/up types; Unsloth's Q4_K / Q5_K take the CUDA layout below
     const bool amd_gu = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
                         L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42;
+    if (q20x_on(L) && !nib_layout(L)) {   // STRATA_Q20X=1: 32 rows a block, 1280 gate/up rows
+        q20x_kernel<40, true><<<dim3((unsigned) (2 * L.n_ff / 32), (unsigned) cap_groups), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else
     if ((em == 1 || em == 2 || em == 4) && amd_gu && !nib_layout(L)) {
         switch (L.gu_type) {
             STRATA_GU_AMD(16) STRATA_GU_AMD(17) STRATA_GU_AMD(18) STRATA_GU_AMD(21) STRATA_GU_AMD(22) STRATA_GU_AMD(23)
@@ -6719,11 +7656,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
 #if STRATA_EXP_LAYOUTS
+    if (q20x_on(L) && !nib_layout(L) && L.had_block == 0) {   // STRATA_Q20X=1: 128 rows a block, 2560 down rows
+        q20x_kernel<10, false><<<dim3((unsigned) (L.n_embd / 128), (unsigned) cap_groups), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+        check("native_expert_grouped/down q20x");
+        return;
+    }
     const int em0d = sm75_down_em(em0, cap_groups);
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
-    const bool lds_down_ok = L.d_type == 42 || (L.d_type == 20 && !gfx1151_exp8(dev_d));
+    const bool lds_down_ok = L.d_type == 42 || (L.d_type == 20 && !gfx1151_exp8(dev_d) && exp_lds_down20());
+    if (L.d_type == 20 && L.n_ff == TPR_NFF && L.d_row == 360 && L.had_block == 0 && down_l20_on()) {
+        down_iq4nl_l20_kernel<2><<<dim3((unsigned) ((L.n_embd + 23) / 24), (unsigned) cap_groups), 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down l20");
+        return;
+    }
+    if (L.d_type == 42 && L.n_ff == TPR_NFF && L.d_row == 180 && L.had_block == 0 && down_l10_on()) {
+        down_q20_l10_kernel<4><<<dim3((unsigned) ((L.n_embd + 95) / 96), (unsigned) cap_groups), 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down l10");
+        return;
+    }
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
@@ -6732,7 +7686,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped/down");
         return;
     }
-    const int em = em0d >= 5 ? kExpFallback : em0d;
+    const int em = em0d >= 5 ? exp_fallback() : em0d;
     const dim3 gd_amd((unsigned) ((L.n_embd + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
 #define STRATA_D_AMD(T) \
     case T: if (em == 1) native_down_amd_kernel<T, 1><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \

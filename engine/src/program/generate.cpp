@@ -613,6 +613,13 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
 }
+// STRATA_ADAPT_PROMPT_W (opt-in, default 0 = off): the prompt's routing seeds the VRAM tier's usage counts, so the first
+// adaptive rounds after a long prompt swap in the experts that prompt used.  W is the count an expert every prompt token routed
+// to gets (an expert a share f of the tokens routed to gets W x f).
+float adapt_prompt_w() {
+    static const float w = [] { const char* v = std::getenv("STRATA_ADAPT_PROMPT_W"); const float x = v ? (float) std::atof(v) : 0.0f; return x > 0.0f ? x : 0.0f; }();
+    return w;
+}
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
@@ -4130,6 +4137,13 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_HIP)
+    {   // the gfx906 / gfx908 compat build: MI100's exact switches (arch_defaults.hpp gfx908_default_env), before any switch is read
+        cudaDeviceProp ad{};
+        if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) strata::core::apply_gfx908_defaults(ad.gcnArchName);
+        else (void) cudaGetLastError();
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
@@ -6475,6 +6489,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+        strata::prefill::Prefill::set_expert_rank(profile, g.n_layers, g.n_expert);   // STRATA_PF_PREFETCH's order
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -14421,6 +14436,74 @@ int main(int argc, char** argv) {
                 drive.d.res_dirty_idx.clear();
             }
         };
+        // STRATA_REFILL_DEFER=1 (opt-in, one GPU, serial decode): the prompt path's lent slots are refilled on the refill
+        // stream while the last prompt tokens and the first decode windows run; until the copies land those experts stay
+        // non-resident (the pool computes them, from the RAM copy that holds the lend region), then the table takes them.
+        // Anything that gives slots away or moves residency (the next loan, the K/V growing, the adaptive tier) waits
+        // for the copies first (def_finish(true)); the tier skips its rounds while they are in flight.
+        std::vector<std::pair<int32_t, int32_t>> def_lent;
+        size_t def_issued = 0, def_landed = 0;   // def_lent[0, landed) are in the table, [landed, issued) are copying
+        bool def_live = false;
+        bool def_kernel = false;                 // STRATA_REFILL_DEFER=2: copy kernels instead of the copy engine
+        cudaEvent_t def_ev = nullptr;
+        cudaEventCreateWithFlags(&def_ev, cudaEventDisableTiming);
+        Clock::time_point def_t0;
+        // STRATA_REFILL_DEFER_STEP: the slots queued per decode window (default 48, ~75 MB: 6 ms of PCIe 3 beside a ~30 ms window;
+        // measured at 4K: the windows during the refill 29.1 ms, after it 29.6)
+        static const size_t def_step = [] { const char* v = std::getenv("STRATA_REFILL_DEFER_STEP"); const long n = v ? std::atol(v) : 48; return (size_t) (n > 0 ? n : 48); }();
+        auto def_issue = [&](size_t upto) -> bool {   // queue def_lent[issued, upto) and record def_ev after them
+            upto = std::min(upto, def_lent.size());
+            for (; def_issued < upto; ++def_issued) {
+                const auto [i, slot] = def_lent[def_issued];
+                const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                uint8_t* dst = xcache.device_slot(slot);
+                if (b == nullptr || dst == nullptr) return false;
+                void* dsrc = nullptr;
+                if (def_kernel && nb % 16 == 0 && ((uintptr_t) b & 15) == 0 && ((uintptr_t) dst & 15) == 0 &&
+                    cudaHostGetDevicePointer(&dsrc, const_cast<uint8_t*>(b), 0) == cudaSuccess && dsrc != nullptr) {
+                    strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, nb / 4, (void*) adapt_stream);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    continue;
+                }
+                (void) cudaGetLastError();
+                if (cudaMemcpyAsync(dst, b, (size_t) nb, cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) return false;
+                srcp->note_async_read(b, adapt_stream);
+            }
+            return cudaEventRecord(def_ev, adapt_stream) == cudaSuccess;
+        };
+        // the landed batch goes into the table; `wait`: everything left is queued and waited for
+        auto def_finish = [&](bool wait) {
+            if (!def_live) return;
+            if (wait) {
+                if (!def_issue(def_lent.size())) cudaStreamSynchronize(adapt_stream);
+                cudaEventSynchronize(def_ev);
+            } else if (cudaEventQuery(def_ev) != cudaSuccess) return;
+            for (; def_landed < def_issued; ++def_landed) {
+                const auto [i, slot] = def_lent[def_landed];
+                if (host_res[(size_t) i] == strata::core::kNotResident) host_res[(size_t) i] = slot;
+            }
+            res_upload();
+            if (def_landed < def_lent.size()) {   // the next batch, beside the next window
+                if (!def_issue(def_issued + def_step)) {
+                    cudaStreamSynchronize(adapt_stream);
+                    def_issue(def_lent.size());
+                    cudaEventSynchronize(def_ev);
+                    for (; def_landed < def_issued; ++def_landed) {
+                        const auto [i, slot] = def_lent[def_landed];
+                        if (host_res[(size_t) i] == strata::core::kNotResident) host_res[(size_t) i] = slot;
+                    }
+                    res_upload();
+                } else return;
+            }
+            if (std::getenv("STRATA_TRACE") != nullptr)
+                std::fprintf(stderr, "strata trace: deferred refill of %zu slots landed %.1f ms after it was queued (%s)\n",
+                             def_lent.size(), std::chrono::duration<double, std::milli>(Clock::now() - def_t0).count(),
+                             wait ? "waited" : "polled");
+            def_lent.clear();
+            def_issued = def_landed = 0;
+            def_live = false;
+        };
         // Where the tier does not wait for its copies (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1), its evictions reach
         // the device's tables before the next window: adapt() marks them non-resident at once, apply_pending uploads
         // only when the round's copies land - a window or more later, and until then doorbell_publish_res skips the
@@ -15111,6 +15194,7 @@ int main(int argc, char** argv) {
         // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
         auto adapt_quiesce = [&] {
             cudaDeviceSynchronize();
+            def_finish(true);
             apply_pending(true);
             if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
                 a_err = true;
@@ -15237,6 +15321,15 @@ int main(int argc, char** argv) {
         // 149-prefetch STRATA_RAM_ADAPT2: the prompt's routing seeds the RAM policy with a limited weight
         // (STRATA_RAM_ADAPT_PROMPT_W, default 0.25: an expert every prompt token routes to counts like ~5 decode routings),
         // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched
+        if (adapt_prompt_w() > 0.0f && !drive.d.usage.empty() && !(ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) && !multi_gpu) {
+            sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
+                if (l < 0 || l >= g.n_layers || n <= 0) return;
+                const float per = adapt_prompt_w() * (float) g.n_expert_used / (float) n;
+                float* u = drive.d.usage.data() + l * g.n_expert;
+                for (int64_t i = 0; i < n; ++i)
+                    if (ids[i] >= 0 && ids[i] < g.n_expert) u[ids[i]] += per;
+            };
+        }
         if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
@@ -19337,7 +19430,29 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
+            static const bool refill_defer = [] { const char* v = std::getenv("STRATA_REFILL_DEFER"); return v != nullptr && (v[0] == '1' || v[0] == '2'); }();
+            static const bool refill_defer_kernel = [] { const char* v = std::getenv("STRATA_REFILL_DEFER"); return v != nullptr && v[0] == '2'; }();
             auto refill = [&](std::string& e) -> bool {
+                // STRATA_REFILL_DEFER_MAX: a larger loan is refilled before decoding as before (default 2048 slots: at 4406, a
+                // 32K prompt's, the experts missing for ~90 windows cost the decode more than the wait)
+                static const size_t def_max = [] { const char* v = std::getenv("STRATA_REFILL_DEFER_MAX"); const long n = v ? std::atol(v) : 2048; return (size_t) (n > 0 ? n : 2048); }();
+                if (refill_defer && pf_parts.size() == 1 && !pf_parts[0].lent.empty() && pf_parts[0].lent.size() <= def_max && stages.empty() && !multi_gpu &&
+                    !peer.valid() && !ajob && !remote_caches && o.batch <= 1 && !pipe && pending.empty() && !def_live && drive.d.fetch_admit == 0 &&
+                    pf_parts[0].cache == &xcache) {
+                    PfPart& p = pf_parts[0];
+                    const strata::core::OnDevice on(p.dev);
+                    cudaDeviceSynchronize();   // the prompt path's last use of the loan has finished
+                    def_lent = std::move(p.lent);
+                    p.lent.clear();
+                    p.lent_chunk = 0;
+                    def_issued = def_landed = 0;
+                    def_kernel = refill_defer_kernel;
+                    def_live = true;
+                    def_t0 = Clock::now();
+                    if (!def_issue(def_step)) { e = "deferred refill: a copy could not be queued"; return false; }
+                    tr("refill deferred", (long long) def_lent.size());
+                    return true;
+                }
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -19365,6 +19480,7 @@ int main(int argc, char** argv) {
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                def_finish(true);   // STRATA_REFILL_DEFER: the slots it may lend again have landed
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
@@ -20200,6 +20316,7 @@ int main(int argc, char** argv) {
                 return true;
             };
             apply_pending(true);
+            def_finish(true);
             const auto drain_t0 = Clock::now();
             const bool drained_ok = adapt_tick(true);
             // 149: how long the request waited for the adaptive round still in flight (in the prompt's time)
@@ -21746,6 +21863,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
+                def_finish(false);   // STRATA_REFILL_DEFER: the prompt's lent slots, once landed
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -21850,7 +21968,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
+                if (!drive.d.usage.empty() && !ajob && !def_live && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
                     adapt_thr = std::thread([&] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -21944,6 +22062,22 @@ int main(int argc, char** argv) {
                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
+                }
+                {   // STRATA_SLOW_WIN_MS=N (diagnostics): a window longer than N ms prints where its time went
+                    static const double slow_ms = [] { const char* v = std::getenv("STRATA_SLOW_WIN_MS"); return v ? std::atof(v) : 0.0; }();
+                    if (slow_ms > 0) {
+                        static Clock::time_point sw_prev{};
+                        static double sw_w = 0, sw_r = 0, sw_c = 0, sw_d = 0, sw_j = 0;
+                        const Clock::time_point sw_now = Clock::now();
+                        const double tot = sw_prev == Clock::time_point{} ? 0.0 : std::chrono::duration<double, std::milli>(sw_now - sw_prev).count();
+                        if (tot > slow_ms)
+                            std::fprintf(stderr, "strata slow window: at %.3f: %.1f ms T %d a %d p %lld = adapt wait %.1f run %.1f commit %.1f draft %.1f join %.1f; "
+                                                 "longest GPU-reach wait %.1f ms at layer %lld\n",
+                                         std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), tot, T, a, (long long) p, dt_adapt_wait - sw_w, dt_run - sw_r, dt_commit - sw_c, dt_draft - sw_d,
+                                         dt_adapt_join - sw_j, ver.max_wait_ms, (long long) ver.max_wait_layer);
+                        ver.max_wait_ms = 0; ver.max_wait_layer = -1;
+                        sw_prev = sw_now; sw_w = dt_adapt_wait; sw_r = dt_run; sw_c = dt_commit; sw_d = dt_draft; sw_j = dt_adapt_join;
+                    }
                 }
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
@@ -22748,6 +22882,7 @@ int main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
+    std::vector<float> prompt_seed;   // STRATA_ADAPT_PROMPT_W: the prompt's routing, added to the tier's usage once it exists
     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps);
     // #1595: not by default when the cache holds every expert (nothing to take)
@@ -22915,6 +23050,16 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
+        if (adapt_prompt_w() > 0.0f) {
+            prompt_seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+            prefill.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
+                if (l < 0 || l >= g.n_layers || n <= 0) return;
+                const float per = adapt_prompt_w() * (float) g.n_expert_used / (float) n;
+                float* u = prompt_seed.data() + l * g.n_expert;
+                for (int64_t i = 0; i < n; ++i)
+                    if (ids[i] >= 0 && ids[i] < g.n_expert) u[ids[i]] += per;
+            };
+        }
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -23294,6 +23439,12 @@ int main(int argc, char** argv) {
         const uint64_t fbytes0 = src.file_blob_bytes(), fall0 = src.file_read_bytes();
         const double fms0 = src.file_ms();
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (!drive.d.usage.empty() && prompt_seed.size() == drive.d.usage.size()) {
+            double tot = 0;
+            for (size_t i = 0; i < prompt_seed.size(); ++i) { drive.d.usage[i] += prompt_seed[i]; tot += prompt_seed[i]; }
+            std::fprintf(stderr, "strata generate: STRATA_ADAPT_PROMPT_W=%g: the prompt's routing seeded the VRAM tier (%.0f counts)\n",
+                         adapt_prompt_w(), tot);
+        }
         const char* fetch_off = d_res == nullptr ? "no residency table" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;

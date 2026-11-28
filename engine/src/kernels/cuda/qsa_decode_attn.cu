@@ -12,8 +12,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 
@@ -339,6 +342,199 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                                  part_acc, part_m, part_l, n_chunks, cap,
                                                                  scratch_stride);
 }
+
+#if defined(__HIPCC__)
+// ---- MI100 (gfx908), opt-in STRATA_ATTN_MFMA=1: attn_chunk_kernel<1>'s block (one query, one KV head, 64 cells) on the
+// FP16 matrix cores (v_mfma_f32_16x16x16f16, FP32 accumulation).  Not bit-identical: Q and K x scale enter the score
+// product as FP16 (the K codes are int8, the scale FP16, so their product rounds to FP16's 11 bits), and the
+// probabilities x V scale as FP16 with V's int8 codes exact.  The partials (part_acc / part_m / part_l) have the
+// default kernel's layout, so the merge is unchanged.  The 256 dimensions of a score are taken in the order
+// d = 64 g + 4 s + j (g = lane / 16, s = the MFMA step, j = 0..3): a lane reads its cell's 64-byte group g in one
+// go and needs one K scale.  The value product folds V's scale (one per 64 dimensions, i.e. per wave) into the
+// probabilities, so V's codes go to FP16 as they are; V is staged transposed ([dimension][cell]) in shared memory.
+typedef _Float16 mf_h4 __attribute__((ext_vector_type(4)));
+typedef float mf_f4 __attribute__((ext_vector_type(4)));
+constexpr int MF_VT = CHUNK + 4;   // bytes per transposed V row (a dimension's 64 cells, padded)
+__global__ void __launch_bounds__(THREADS, 3) attn_chunk_mfma_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const int32_t* __restrict__ step, int n_kv_heads,
+                                                                  int page_size, float scale, float* __restrict__ part_acc,
+                                                                  float* __restrict__ part_m, float* __restrict__ part_l,
+                                                                  int n_chunks, int cap, long long scratch_stride) {
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    __shared__ long long srow[CHUNK];
+    __shared__ float sS[G][CHUNK];                    // scores, then probabilities
+    __shared__ __half sVs[HD / KV_Q8_GROUP][CHUNK];   // V scale [group][cell] (0 for a masked cell)
+    __shared__ __align__(16) int8_t sVt[HD][MF_VT];   // V codes, transposed
+    static_assert(HD == 256 && KV_Q8_GROUP == 64 && CHUNK == 64 && THREADS == 256, "attn_chunk_mfma_kernel's mapping");
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * n_chunks + chunk;
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    // Q: lane (h = lane % 16, f = lane / 16) reads q[h][64 g + 16 s + 4 f + j] for the 16 steps (g, s) inside the score
+    // loop (L1/L2-resident; holding it would cost 64 registers), split into FP16 hi + lo there, so the product with K's
+    // exact int8 codes keeps ~22 bits of Q
+    const int fh = lane & 15, fg = lane >> 4;
+    const float* qrow = q + (size_t) (kvh * G + (fh < G ? fh : 0)) * HD + 4 * fg;
+    __syncthreads();
+    // K of this wave's 16 cells (cell 16 wave + lane % 16): 4 bytes of each 16-dimension step and the cell's 4 scales
+    const int kc = 16 * wave + fh;
+    const long long krow = srow[kc];
+    const bool kvalid = kc < n_here && krow >= 0;
+    uint32_t kw[16];
+    float ksc[4] = {0.f, 0.f, 0.f, 0.f};
+    {
+        const int8_t* kp = p.k_q + (kvalid ? krow : 0) * HD + 4 * fg;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) kw[i] = kvalid ? *reinterpret_cast<const uint32_t*>(kp + 16 * i) : 0u;
+        if (kvalid) {
+            const uint2 sb = *reinterpret_cast<const uint2*>(p.k_scale + krow * (HD / KV_Q8_GROUP));
+            ksc[0] = __half2float(__ushort_as_half((uint16_t) (sb.x & 0xFFFF)));
+            ksc[1] = __half2float(__ushort_as_half((uint16_t) (sb.x >> 16)));
+            ksc[2] = __half2float(__ushort_as_half((uint16_t) (sb.y & 0xFFFF)));
+            ksc[3] = __half2float(__ushort_as_half((uint16_t) (sb.y >> 16)));
+        }
+    }
+    // V staging: thread (dimension quad t % 64, cells 16 (t / 64) .. + 15) reads 4 dimensions of 16 cells (a wave reads
+    // whole 256-byte rows), transposes each 4 x 4 byte square with v_perm and writes 4-byte words of the [dimension][cell] rows
+    {
+        const int dq = t & 63, cb = 16 * (t >> 6);
+        uint32_t w[16];
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            const long long vrow = srow[cb + c];
+            w[c] = (cb + c < n_here && vrow >= 0) ? *reinterpret_cast<const uint32_t*>(p.v_q + vrow * HD + 4 * dq) : 0u;
+        }
+        const int vc = t >> 2, vg = t & 3;
+        const long long vrow = srow[vc];
+        sVs[vg][vc] = (vc < n_here && vrow >= 0) ? __ushort_as_half(p.v_scale[vrow * (HD / KV_Q8_GROUP) + vg]) : __float2half(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w0 = w[4 * i], w1 = w[4 * i + 1], w2 = w[4 * i + 2], w3 = w[4 * i + 3];
+            const uint32_t a_lo = __builtin_amdgcn_perm(w1, w0, 0x05010400u), a_hi = __builtin_amdgcn_perm(w1, w0, 0x07030602u);
+            const uint32_t b_lo = __builtin_amdgcn_perm(w3, w2, 0x05010400u), b_hi = __builtin_amdgcn_perm(w3, w2, 0x07030602u);
+            const int c = cb + 4 * i;
+            *reinterpret_cast<uint32_t*>(&sVt[4 * dq + 0][c]) = __builtin_amdgcn_perm(b_lo, a_lo, 0x05040100u);
+            *reinterpret_cast<uint32_t*>(&sVt[4 * dq + 1][c]) = __builtin_amdgcn_perm(b_lo, a_lo, 0x07060302u);
+            *reinterpret_cast<uint32_t*>(&sVt[4 * dq + 2][c]) = __builtin_amdgcn_perm(b_hi, a_hi, 0x05040100u);
+            *reinterpret_cast<uint32_t*>(&sVt[4 * dq + 3][c]) = __builtin_amdgcn_perm(b_hi, a_hi, 0x07060302u);
+        }
+    }
+    // scores: S[h][cell] for h = 4 (lane / 16) + r, cell = 16 wave + lane % 16 (the output column is this lane's own cell);
+    // one accumulator per 64-dimension group, its scale applied in FP32 afterwards
+    {
+        float sc4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            mf_f4 acc = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const uint32_t w4 = kw[4 * g + st];
+                const float4 qv = fh < G ? *reinterpret_cast<const float4*>(qrow + 16 * (4 * g + st)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const mf_h4 qh = mf_h4{(_Float16) qv.x, (_Float16) qv.y, (_Float16) qv.z, (_Float16) qv.w};
+                const mf_h4 qlo = mf_h4{(_Float16) (qv.x - (float) qh[0]), (_Float16) (qv.y - (float) qh[1]),
+                                        (_Float16) (qv.z - (float) qh[2]), (_Float16) (qv.w - (float) qh[3])};
+                const mf_h4 bk = mf_h4{(_Float16) (float) (int8_t) (w4 & 0xFF), (_Float16) (float) (int8_t) ((w4 >> 8) & 0xFF),
+                                       (_Float16) (float) (int8_t) ((w4 >> 16) & 0xFF), (_Float16) (float) (int8_t) (w4 >> 24)};
+                acc = __builtin_amdgcn_mfma_f32_16x16x16f16(qh, bk, acc, 0, 0, 0);
+                acc = __builtin_amdgcn_mfma_f32_16x16x16f16(qlo, bk, acc, 0, 0, 0);
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sc4[r] += acc[r] * ksc[g];
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int h = 4 * fg + r;
+            if (h < G) sS[h][kc] = kvalid ? sc4[r] * scale : -FLT_MAX;
+        }
+    }
+    __syncthreads();
+    // per-head chunk max and exp-sum: wave w takes heads w, w + 4, w + 8, a lane per cell
+    for (int h = wave; h < G; h += 4) {
+        const float a = sS[h][lane];
+        float m = a;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+        const float e = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        sS[h][lane] = e;
+        float l = e;
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) l += __shfl_xor(l, o, 64);
+        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+    }
+    __syncthreads();
+    // values: wave w owns dimensions 64 w .. 64 w + 63 (V scale group w), four 16-dimension tiles; K = the 64 cells in 4 steps
+    mf_h4 pa[4], pl[4];   // probability x V scale as FP16 hi + lo
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int cb = 16 * ks + 4 * fg;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = fh < G ? sS[fh][cb + j] * __half2float(sVs[wave][cb + j]) : 0.0f;
+        pa[ks] = mf_h4{(_Float16) v[0], (_Float16) v[1], (_Float16) v[2], (_Float16) v[3]};
+        pl[ks] = mf_h4{(_Float16) (v[0] - (float) pa[ks][0]), (_Float16) (v[1] - (float) pa[ks][1]),
+                       (_Float16) (v[2] - (float) pa[ks][2]), (_Float16) (v[3] - (float) pa[ks][3])};
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int d = 64 * wave + 16 * nt + fh;
+        mf_f4 acc = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const uint32_t w4 = *reinterpret_cast<const uint32_t*>(&sVt[d][16 * ks + 4 * fg]);
+            const mf_h4 bv = mf_h4{(_Float16) (float) (int8_t) (w4 & 0xFF), (_Float16) (float) (int8_t) ((w4 >> 8) & 0xFF),
+                                   (_Float16) (float) (int8_t) ((w4 >> 16) & 0xFF), (_Float16) (float) (int8_t) (w4 >> 24)};
+            acc = __builtin_amdgcn_mfma_f32_16x16x16f16(pa[ks], bv, acc, 0, 0, 0);
+            acc = __builtin_amdgcn_mfma_f32_16x16x16f16(pl[ks], bv, acc, 0, 0, 0);
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int h = 4 * fg + r;
+            if (h < G) part_acc[((size_t) slot * G + h) * HD + d] = acc[r];
+        }
+    }
+#else
+    __trap();
+#endif
+}
+bool attn_mfma_on() {
+    static int per_dev[64];   // 0 unknown, 1 off, 2 on
+    static const bool env = [] { const char* v = std::getenv("STRATA_ATTN_MFMA"); return v != nullptr && v[0] == '1'; }();
+    if (!env) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        hipDeviceProp_t prop{};
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                        (std::strncmp(prop.gcnArchName, "gfx908", 6) == 0 || std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0 ||
+                         std::strncmp(prop.gcnArchName, "gfx942", 6) == 0);
+        (void) cudaGetLastError();
+        per_dev[dev] = ok ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+#endif
 
 // The same blocks for queries of different slots: query blockIdx.z reads its own slot's pools, everything else is
 // attn_chunk_kernel's batched form (qsa_decode_attn_slots).
@@ -1004,6 +1200,61 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         query_swizzle_said = true;
         std::fprintf(stderr, "strata attn-query-swizzle: active=%d nq=%lld cap=%lld kv_mode=%d lane_cell=%d\n",
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
+    }
+#endif
+#if defined(__HIPCC__)
+    static const int mfma_minq = [] { const char* v = std::getenv("STRATA_ATTN_MFMA_MINQ"); return v ? std::atoi(v) : 1; }();
+    if (kernel < 0 && kv_mode == 1 && G == 12 && n_q >= mfma_minq && attn_mfma_on()) {   // STRATA_ATTN_MFMA=1 (MI100): the FP16 MFMA block
+        static const bool check = std::getenv("STRATA_ATTN_MFMA_CHECK") != nullptr;
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        if (check && cudaStreamIsCapturing(st, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusNone) {
+            // diagnostic: the default lane-cell kernel into scratch, this one into a copy; print the largest differences once per call shape
+            static float* alt = nullptr;
+            static size_t alt_n = 0;
+            const size_t n = (size_t) stride * (size_t) n_q;
+            if (n > alt_n) { if (alt) cudaFree(alt); cudaMalloc(&alt, n * sizeof(float)); alt_n = n; }
+            attn_chunk_kernel<1, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            float* a_acc = alt;
+            float* a_m = alt + (part_m - scratch);
+            float* a_l = alt + (part_l - scratch);
+            attn_chunk_mfma_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, a_acc, a_m, a_l, n_chunks, (int) cap, stride);
+            std::vector<float> h0(n), h1(n);
+            cudaMemcpyAsync(h0.data(), scratch, n * sizeof(float), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h1.data(), alt, n * sizeof(float), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+            // compare the normalized chunk outputs (acc / l) and the maxima where the default wrote a live chunk
+            double worst_o = 0, worst_m = 0, sum_o = 0;
+            size_t cnt = 0;
+            // slots are kvh * n_chunks + chunk with G heads each
+            for (int64_t z = 0; z < n_q; ++z)
+                for (int64_t sl = 0; sl < (int64_t) n_chunks * s.n_head_kv; ++sl)
+                    for (int h = 0; h < G; ++h) {
+                        const size_t base = (size_t) z * stride;
+                        const size_t im = base + (size_t) (part_m - scratch) + (size_t) sl * G + h;
+                        const size_t il = base + (size_t) (part_l - scratch) + (size_t) sl * G + h;
+                        if (!(h0[il] > 0.0f)) continue;
+                        worst_m = std::max(worst_m, (double) std::fabs(h0[im] - h1[im]));
+                        for (int d = 0; d < HD; ++d) {
+                            const size_t ia = base + ((size_t) sl * G + h) * HD + d;
+                            const double a0 = h0[ia] / h0[il], a1 = h1[ia] / h1[il];
+                            const double e = std::fabs(a0 - a1);
+                            worst_o = std::max(worst_o, e);
+                            sum_o += e;
+                            ++cnt;
+                        }
+                    }
+            static int said = 0, calls = 0;
+            ++calls;
+            if (said < 6 || worst_o > 0.01 || worst_m > 0.05) {
+                std::fprintf(stderr, "[call %d] ", calls);
+                ++said;
+                std::fprintf(stderr, "strata attn-mfma check: n_q %lld cap %lld: |acc/l| max diff %.3g mean %.3g, |m| max diff %.3g (%zu values)\n",
+                             (long long) n_q, (long long) cap, worst_o, cnt ? sum_o / cnt : 0.0, worst_m, cnt);
+            }
+            return;   // the default kernel's partials stay in scratch
+        }
+        attn_chunk_mfma_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        return;
     }
 #endif
 #define STRATA_ATTN_LC(M) attn_chunk_kernel<M, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)

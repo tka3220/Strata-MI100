@@ -58,6 +58,25 @@ namespace {
 
 constexpr int QK = 256;
 constexpr int Q8K = 32;
+// The k-quant dots' (integer dot x sub-block scale): |dot| < 2^15 and |scale| < 2^8 in every format here, so the 24-bit
+// multiply gives the same integer; on gfx906 / gfx908 it is a full-rate v_mul_i32_i24 instead of the quarter-rate
+// v_mul_lo_u32 the compiler emits for a 32-bit product (the same bits; only the AMD compat build uses it)
+#if defined(STRATA_HIP_GFX906)
+#define STRATA_IMUL_SMALL(a, b) __mul24((a), (b))
+#else
+#define STRATA_IMUL_SMALL(a, b) ((a) * (b))
+#endif
+// gfx906 / gfx908 have no packed int8 saturating subtract: __vsubss4 becomes a per-byte extract / clamp / pack.  Both callers
+// below never saturate, so these integer forms give the same four bytes.
+//  Q3_K: vil bytes in [0, 3], vih bytes in {0, 4}: vil - vih is vil with the top six bits set when vih is 4 (4 * 63 = 0xFC)
+//  Q6_K: bytes of x in [0, 63]: x + 0x60 (0x60..0x9f) never carries, the xor takes 0x80 back (x - 0x20 as int8)
+#if defined(STRATA_HIP_GFX906)
+#define STRATA_Q3_SUB(vil, vih) ((vil) | (((vih) << 6) - (vih)))
+#define STRATA_Q6_SUB32(x) (((x) + 0x60606060) ^ (int) 0x80808080)
+#else
+#define STRATA_Q3_SUB(vil, vih) __vsubss4((vil), (vih))
+#define STRATA_Q6_SUB32(x) __vsubss4((x), 0x20202020)
+#endif
 constexpr int QI = 32;
 constexpr int VDR = 2;
 constexpr int WARPS = 4;
@@ -205,8 +224,8 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * STRATA_IMUL_SMALL(dot1, sc[i]);
+        sumf_m += d8[i] * STRATA_IMUL_SMALL(dot2, m[i]);
     }
     const float2 dm5f = __half22float2(dm5);
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
@@ -385,8 +404,8 @@ __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = (sc_low | sc_high) - 32;
         const int vil = (vl >> (2 * i)) & 0x03030303;
         const int vih = ((vh >> i) << 2) & 0x04040404;
-        const int vi = __vsubss4(vil, vih);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        const int vi = STRATA_Q3_SUB(vil, vih);
+        sumf += d8[i] * STRATA_IMUL_SMALL(STRATA_DP4A(vi, u[i], 0), sc);
     }
     return d3 * sumf;
 }
@@ -553,8 +572,8 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
         const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * STRATA_IMUL_SMALL(dot1, sc[i]);
+        sumf_m += d8[i] * STRATA_IMUL_SMALL(dot2, m[i]);
     }
     const float2 dm4f = __half22float2(dm4);
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -648,8 +667,8 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        const int vi = STRATA_Q6_SUB32(vil | vih);
+        sumf += d8[i] * STRATA_IMUL_SMALL(STRATA_DP4A(vi, u[i], 0), sc);
     }
     return d * sumf;
 }
@@ -665,8 +684,8 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
         const int sc = scs[i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        const int vi = STRATA_Q6_SUB32(vil | vih);
+        sumf += d8[i] * STRATA_IMUL_SMALL(STRATA_DP4A(vi, u[i], 0), sc);
     }
     return d * sumf;
 }
@@ -1417,7 +1436,7 @@ template<> struct B6X<Q6KTraits> {
         for (int i = 0; i < 2; ++i) {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4(vil | vih, 0x20202020);
+            const int vi = STRATA_Q6_SUB32(vil | vih);
             sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
         }
         return w.d * sumf;
@@ -3551,6 +3570,678 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
+#if defined(STRATA_HIP_GFX906)
+// ---- MMVX (STRATA_MMVX=1, opt-in; gfx906 / gfx908): the dense k-quant rows x 1..8 q8_1 columns with a lane per 128 values
+// (half a 256-value superblock) and the columns staged once a block in LDS.  The codes are unpacked once per lane and serve
+// every column; a q8_1 block's 32 values are one integer sum (both 16-value scales applied in integers) and one float
+// multiply-add a column, instead of one per 4 values.  The integer sums are vec_dot_q3_K_q8_1's; the float sums run in
+// another order (per 32 values, then the superblock's d, then TPR lanes summed in lane order), so the bits differ from
+// the default kernels'.
+namespace mmvx {
+typedef unsigned u32x4a __attribute__((ext_vector_type(4), aligned(4)));
+__device__ __forceinline__ void load_9(const uint8_t* p, uint32_t (&o)[8]) {   // 32 bytes at a 2-byte aligned address
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t* q = (const uint32_t*) (a & ~(uintptr_t) 3);
+    const int sh = (int) (a & 3) * 8;
+    const u32x4a v0 = *(const u32x4a*) q, v1 = *(const u32x4a*) (q + 4);
+    const uint32_t t = sh ? q[8] : 0u;
+    const uint32_t w[9] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, t};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = __builtin_amdgcn_alignbit(w[i + 1], w[i], sh);
+}
+template<int NC, int TPR, int NT>
+__global__ void __launch_bounds__(NT) q3k_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                                  float* __restrict__ y, int n_in, int n_out) {
+    constexpr int RPB = NT / TPR;
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int nb32 = n_in / 32, nb16 = n_in / 16;
+    int8_t* xs = (int8_t*) smem;                                   // [NC][n_in]
+    float* xd = (float*) (smem + (size_t) NC * n_in);              // [NC][nb32]
+    int* x16 = (int*) (xd + (size_t) NC * nb32);                   // [NC][nb16] the sum of each 16 values
+    float* red = (float*) (x16 + (size_t) NC * nb16);              // [NC][RPB][TPR]
+    const int t = threadIdx.x;
+    for (int i = t; i < NC * nb32; i += NT) {
+        const Q81Block& b = x[i];   // column c's blocks follow column c - 1's (n_in / 32 a column)
+        const u32x4a* q = (const u32x4a*) b.qs;
+        const u32x4a a0 = q[0], a1 = q[1];
+        *(uint4*) (xs + (size_t) i * 32) = make_uint4(a0.x, a0.y, a0.z, a0.w);
+        *(uint4*) (xs + (size_t) i * 32 + 16) = make_uint4(a1.x, a1.y, a1.z, a1.w);
+        xd[i] = __low2float(b.ds);
+        x16[2 * i] = STRATA_DP4A((int) a0.w, 0x01010101, STRATA_DP4A((int) a0.z, 0x01010101, STRATA_DP4A((int) a0.y, 0x01010101, STRATA_DP4A((int) a0.x, 0x01010101, 0))));
+        x16[2 * i + 1] = STRATA_DP4A((int) a1.w, 0x01010101, STRATA_DP4A((int) a1.z, 0x01010101, STRATA_DP4A((int) a1.y, 0x01010101, STRATA_DP4A((int) a1.x, 0x01010101, 0))));
+    }
+    __syncthreads();
+    const int r = t / TPR, sub = t % TPR;
+    const int row = (int) blockIdx.x * RPB + r;
+    const int halves = n_in / 128;
+    const size_t row_bytes = (size_t) (n_in / 256) * 110;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (r < RPB && row < n_out) {
+        for (int hv = sub; hv < halves; hv += TPR) {
+            const int sb = hv >> 1, h = hv & 1;
+            const uint8_t* blk = w + (size_t) row * row_bytes + (size_t) sb * 110;
+            uint32_t qs[8], hm[8];
+            load_9(blk + 32 + 32 * h, qs);
+            load_9(blk, hm);
+            // scales[0..11] and d (bytes 96..109)
+            const uint8_t* sp = blk + 96;
+            const uint32_t* sq = (const uint32_t*) ((uintptr_t) sp & ~(uintptr_t) 3);
+            const int ssh = (int) ((uintptr_t) sp & 3) * 8;
+            const uint32_t s0 = sq[0], s1 = sq[1], s2 = sq[2], s3 = ssh ? sq[3] : 0u;   // (never past the block's 110 bytes)
+            const uint32_t S0 = __builtin_amdgcn_alignbit(s1, s0, ssh), S1 = __builtin_amdgcn_alignbit(s2, s1, ssh),
+                           S2 = __builtin_amdgcn_alignbit(s3, s2, ssh);
+            const float d = __half2float(*(const half*) (blk + 108));
+            // the eight 6-bit scales of this half (subblocks 8h .. 8h + 7), minus 32
+            const uint32_t lo0 = (S0 >> (4 * h)) & 0x0F0F0F0Fu, lo1 = (S1 >> (4 * h)) & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (S2 >> (4 * h)) & 0x03030303u, hi1 = (S2 >> (4 * h + 2)) & 0x03030303u;
+            const uint32_t sc0 = lo0 | (hi0 << 4), sc1 = lo1 | (hi1 << 4);
+            int sc[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                sc[k] = (int) ((sc0 >> (8 * k)) & 0xFF) - 32;
+                sc[4 + k] = (int) ((sc1 >> (8 * k)) & 0xFF) - 32;
+            }
+            float part[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) part[c] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {   // the q8_1 block 4h + j: values 32 (4h + j) .. + 31 of the superblock
+                const int jb = 4 * h + j;
+                int v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    v[k] = (int) (((qs[k] >> (2 * j)) & 0x03030303u) | (((hm[k] >> jb) & 0x01010101u) << 2));   // code + 4
+                const int b32 = sb * 8 + jb;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int4* xp = (const int4*) (xs + (size_t) c * n_in + (size_t) b32 * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    int sa = STRATA_DP4A(v[3], xa.w, STRATA_DP4A(v[2], xa.z, STRATA_DP4A(v[1], xa.y, STRATA_DP4A(v[0], xa.x, 0))));
+                    int sbb = STRATA_DP4A(v[7], xb.w, STRATA_DP4A(v[6], xb.z, STRATA_DP4A(v[5], xb.y, STRATA_DP4A(v[4], xb.x, 0))));
+                    sa -= 4 * x16[c * nb16 + 2 * b32];
+                    sbb -= 4 * x16[c * nb16 + 2 * b32 + 1];
+                    const int is = sc[2 * j] * sa + sc[2 * j + 1] * sbb;
+                    part[c] = fmaf(xd[c * nb32 + b32], (float) is, part[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[c] = fmaf(d, part[c], acc[c]);
+        }
+    }
+    if (r < RPB) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) red[(c * RPB + r) * TPR + sub] = acc[c];
+    }
+    __syncthreads();
+    for (int i = t; i < NC * RPB; i += NT) {
+        const int c = i / RPB, rr = i % RPB;
+        const int orow = (int) blockIdx.x * RPB + rr;
+        if (orow >= n_out) continue;
+        float v = 0.0f;
+        for (int k = 0; k < TPR; ++k) v += red[i * TPR + k];
+        y[(size_t) c * n_out + orow] = v;
+    }
+}
+template<int NC, int TPR, int NT>
+void q3k_launch(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int RPB = NT / TPR;
+    const size_t sh = (size_t) NC * n_in + (size_t) NC * (n_in / 32) * 4 + (size_t) NC * (n_in / 16) * 4 + (size_t) NC * RPB * TPR * 4;
+    q3k_kernel<NC, TPR, NT><<<(unsigned) ((n_out + RPB - 1) / RPB), NT, sh, s>>>((const uint8_t*) wt, (const Q81Block*) xq, y, n_in, n_out);
+}
+int nt_env() { static const int v = [] { const char* e = std::getenv("STRATA_MMVX_NT"); return e ? std::atoi(e) : 256; }(); return v; }
+template<int NC, int TPR>
+void q3k_nt(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    switch (nt_env()) {
+        case 512: q3k_launch<NC, TPR, 512>(wt, xq, y, n_in, n_out, s); break;
+        case 1024: q3k_launch<NC, TPR, 1024>(wt, xq, y, n_in, n_out, s); break;
+        default: q3k_launch<NC, TPR, 256>(wt, xq, y, n_in, n_out, s); break;
+    }
+}
+// Q6_K (STRATA_MMVX=1 with format bit 8): q3k_kernel's shape for the 210-byte superblock - a lane per 128 values, one integer
+// sum per 16 values (code - 32: the 16-value sums of the column subtracted), both 16-value scales in integers, one float
+// multiply-add a 32 values.  The integer sums are vec_dot_q6_K_q8_1's; the float order differs (output-changing, as MMVX).
+template<int NC, int TPR, int NT>
+__global__ void __launch_bounds__(NT) q6k_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                                  float* __restrict__ y, int n_in, int n_out) {
+    constexpr int RPB = NT / TPR;
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int nb32 = n_in / 32, nb16 = n_in / 16;
+    int8_t* xs = (int8_t*) smem;                                   // [NC][n_in]
+    float* xd = (float*) (smem + (size_t) NC * n_in);              // [NC][nb32]
+    int* x16 = (int*) (xd + (size_t) NC * nb32);                   // [NC][nb16]
+    float* red = (float*) (x16 + (size_t) NC * nb16);              // [NC][RPB][TPR]
+    const int t = threadIdx.x;
+    for (int i = t; i < NC * nb32; i += NT) {
+        const Q81Block& b = x[i];
+        const u32x4a* q = (const u32x4a*) b.qs;
+        const u32x4a a0 = q[0], a1 = q[1];
+        *(uint4*) (xs + (size_t) i * 32) = make_uint4(a0.x, a0.y, a0.z, a0.w);
+        *(uint4*) (xs + (size_t) i * 32 + 16) = make_uint4(a1.x, a1.y, a1.z, a1.w);
+        xd[i] = __low2float(b.ds);
+        x16[2 * i] = STRATA_DP4A((int) a0.w, 0x01010101, STRATA_DP4A((int) a0.z, 0x01010101, STRATA_DP4A((int) a0.y, 0x01010101, STRATA_DP4A((int) a0.x, 0x01010101, 0))));
+        x16[2 * i + 1] = STRATA_DP4A((int) a1.w, 0x01010101, STRATA_DP4A((int) a1.z, 0x01010101, STRATA_DP4A((int) a1.y, 0x01010101, STRATA_DP4A((int) a1.x, 0x01010101, 0))));
+    }
+    __syncthreads();
+    const int r = t / TPR, sub = t % TPR;
+    const int row = (int) blockIdx.x * RPB + r;
+    const int halves = n_in / 128;
+    const size_t row_bytes = (size_t) (n_in / 256) * 210;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (r < RPB && row < n_out) {
+        for (int hv = sub; hv < halves; hv += TPR) {
+            const int sb = hv >> 1, h = hv & 1;
+            const uint8_t* blk = w + (size_t) row * row_bytes + (size_t) sb * 210;
+            uint32_t qa[8], qb[8], qh[8];
+            load_9(blk + 64 * h, qa);          // ql bytes 0..31 of the half
+            load_9(blk + 64 * h + 32, qb);     // ql bytes 32..63
+            load_9(blk + 128 + 32 * h, qh);    // qh bytes of the half
+            const uint8_t* sp = blk + 192 + 8 * h;   // the half's eight int8 scales
+            const uint32_t* sq = (const uint32_t*) ((uintptr_t) sp & ~(uintptr_t) 3);
+            const int ssh = (int) ((uintptr_t) sp & 3) * 8;
+            const uint32_t s0 = sq[0], s1 = sq[1], s2 = ssh ? sq[2] : 0u;
+            const uint32_t S0 = __builtin_amdgcn_alignbit(s1, s0, ssh), S1 = __builtin_amdgcn_alignbit(s2, s1, ssh);
+            const float d = __half2float(*(const half*) (blk + 208));
+            int sc[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) { sc[k] = (int) (int8_t) (S0 >> (8 * k)); sc[4 + k] = (int) (int8_t) (S1 >> (8 * k)); }
+            float part[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) part[c] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {   // values 32 j .. of the half: ql (j odd: bytes 32..) nibble j / 2, qh bits 2 j
+                int v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t ql = (j & 1) ? qb[k] : qa[k];
+                    v[k] = (int) (((ql >> (4 * (j >> 1))) & 0x0F0F0F0Fu) | (((qh[k] >> (2 * j)) & 0x03030303u) << 4));   // code + 32
+                }
+                const int b32 = sb * 8 + 4 * h + j;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int4* xp = (const int4*) (xs + (size_t) c * n_in + (size_t) b32 * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    int sa = STRATA_DP4A(v[3], xa.w, STRATA_DP4A(v[2], xa.z, STRATA_DP4A(v[1], xa.y, STRATA_DP4A(v[0], xa.x, 0))));
+                    int sbb = STRATA_DP4A(v[7], xb.w, STRATA_DP4A(v[6], xb.z, STRATA_DP4A(v[5], xb.y, STRATA_DP4A(v[4], xb.x, 0))));
+                    sa -= 32 * x16[c * nb16 + 2 * b32];
+                    sbb -= 32 * x16[c * nb16 + 2 * b32 + 1];
+                    const int is = sc[2 * j] * sa + sc[2 * j + 1] * sbb;
+                    part[c] = fmaf(xd[c * nb32 + b32], (float) is, part[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[c] = fmaf(d, part[c], acc[c]);
+        }
+    }
+    if (r < RPB) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) red[(c * RPB + r) * TPR + sub] = acc[c];
+    }
+    __syncthreads();
+    for (int i = t; i < NC * RPB; i += NT) {
+        const int c = i / RPB, rr = i % RPB;
+        const int orow = (int) blockIdx.x * RPB + rr;
+        if (orow >= n_out) continue;
+        float v = 0.0f;
+        for (int k = 0; k < TPR; ++k) v += red[i * TPR + k];
+        y[(size_t) c * n_out + orow] = v;
+    }
+}
+template<int NC, int TPR>
+void q6k_launch(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int NT = 256, RPB = NT / TPR;
+    const size_t sh = (size_t) NC * n_in + (size_t) NC * (n_in / 32) * 4 + (size_t) NC * (n_in / 16) * 4 + (size_t) NC * RPB * TPR * 4;
+    q6k_kernel<NC, TPR, NT><<<(unsigned) ((n_out + RPB - 1) / RPB), NT, sh, s>>>((const uint8_t*) wt, (const Q81Block*) xq, y, n_in, n_out);
+}
+int tpr_env();
+// lanes a row by shape (b6_mmvq_bench, MI100 290 W, us at 2 / 4 columns, the wave kernel first):
+//  K 2560: N 12288 69 -> 46 / 79 -> 57 (4); 10240 65 -> 44 / 71 -> 55 (4); 6144 46 -> 34 / 46 -> 42 (5)
+//  K 6144 N 2560: 2 columns 49 -> 36 (10); 4 columns not faster (0: the wave kernel)
+int q6k_tpr(int K, int N, int nc) {   // STRATA_MMVX_Q6TPR overrides
+    static const int v = [] { const char* e = std::getenv("STRATA_MMVX_Q6TPR"); return e ? std::atoi(e) : -1; }();
+    if (v >= 0) return v;
+    if (K == 2560) return N >= 10240 ? 4 : N >= 6144 ? 5 : 0;
+    return K == 6144 && nc <= 2 ? 10 : 0;
+}
+template<int NC>
+bool q6k_nc(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    switch (q6k_tpr(n_in, n_out, NC)) {
+        case 2: q6k_launch<NC, 2>(wt, xq, y, n_in, n_out, s); return true;
+        case 4: q6k_launch<NC, 4>(wt, xq, y, n_in, n_out, s); return true;
+        case 5: q6k_launch<NC, 5>(wt, xq, y, n_in, n_out, s); return true;
+        case 8: q6k_launch<NC, 8>(wt, xq, y, n_in, n_out, s); return true;
+        case 10: q6k_launch<NC, 10>(wt, xq, y, n_in, n_out, s); return true;
+        case 16: q6k_launch<NC, 16>(wt, xq, y, n_in, n_out, s); return true;
+        case 20: q6k_launch<NC, 20>(wt, xq, y, n_in, n_out, s); return true;
+        default: return false;
+    }
+}
+// Q6_K, K a multiple of 2048 (STRATA_MMVX_Q6R=1 with format bit 8): a lane per 32-value group of the row (K / 32 lanes a
+// block: 192 at K 6144) keeps that group's activations of every column in registers and walks R rows; a row's group
+// sums are added by a halving shuffle tree in each wave and the waves through LDS.  q6k_kernel re-read the activations
+// from LDS for every row (LDS-bound at 4 columns).  The same integer sums per 16 values; another float order (output-
+// changing, as MMVX).  K 6144 N 2560, 4 columns, between other kernels: 38.1 (the wave kernel, bench) -> 32.5 us.
+template <int V, int M, int NV>
+__device__ __forceinline__ void q6r_tree(float (&v)[NV], int lane, int& idx) {
+    if constexpr (M > 0) {
+        if constexpr (V > 1) {
+            constexpr int H = V / 2;
+            const bool up = (lane & M) != 0;
+#pragma unroll
+            for (int i = 0; i < H; ++i) {
+                const float send = up ? v[i] : v[i + H], keep = up ? v[i + H] : v[i];
+                v[i] = keep + __shfl_xor(send, M, 64);
+            }
+            if (up) idx += H;
+            q6r_tree<H, M / 2>(v, lane, idx);
+        } else {
+            v[0] += __shfl_xor(v[0], M, 64);
+            q6r_tree<V, M / 2>(v, lane, idx);
+        }
+    }
+}
+constexpr int q6r_low_mask(int nv, int m) { while (m > 0 && nv > 1) { nv /= 2; m >>= 1; } return m > 0 ? 2 * m - 1 : 0; }
+constexpr int q6r_pow2(int n) { int p = 1; while (p < n) p *= 2; return p; }
+template <int NC, int R, int K>
+__global__ void __launch_bounds__(K / 32) q6r_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                                     float* __restrict__ y, int n_out) {
+    // rows in a rolled loop (the next row's loads issued before this row's math) and each row's NC sums reduced at once:
+    // a small kernel.  Decode runs every kernel once between many others, so its code is fetched cold each time; the
+    // fully unrolled first version (8 rows, ~8 KB) took 30.9 us back to back but 45.6 us between other kernels (46 us
+    // in the engine), this one 30.6 / 32.5 us.
+    constexpr int G = K / 32, NW = G / 64, NVC = q6r_pow2(NC);
+    static_assert(G % 64 == 0, "whole waves");
+    const int g = threadIdx.x, lane = g & 63, wave = g >> 6, sb = g >> 3, h = (g >> 2) & 1, j = g & 3;
+    const int row0 = (int) blockIdx.x * R;
+    constexpr size_t row_bytes = (size_t) (K / 256) * 210;
+    int xv[NC][8], xa[NC], xb[NC];
+    float xd[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const Q81Block& b = x[(size_t) c * G + g];
+        const u32x4a* q = (const u32x4a*) b.qs;
+        const u32x4a a0 = q[0], a1 = q[1];
+        xv[c][0] = (int) a0.x; xv[c][1] = (int) a0.y; xv[c][2] = (int) a0.z; xv[c][3] = (int) a0.w;
+        xv[c][4] = (int) a1.x; xv[c][5] = (int) a1.y; xv[c][6] = (int) a1.z; xv[c][7] = (int) a1.w;
+        xa[c] = 32 * STRATA_DP4A((int) a0.w, 0x01010101, STRATA_DP4A((int) a0.z, 0x01010101, STRATA_DP4A((int) a0.y, 0x01010101, STRATA_DP4A((int) a0.x, 0x01010101, 0))));
+        xb[c] = 32 * STRATA_DP4A((int) a1.w, 0x01010101, STRATA_DP4A((int) a1.z, 0x01010101, STRATA_DP4A((int) a1.y, 0x01010101, STRATA_DP4A((int) a1.x, 0x01010101, 0))));
+        xd[c] = __low2float(b.ds);
+    }
+    __shared__ float red[NW][R][NVC];
+    const uint8_t* base = w + (size_t) sb * 210;
+    const int qlo = 64 * h + 32 * (j & 1), qho = 128 + 32 * h, sco = 192 + 8 * h + 2 * j, sh4 = 4 * (j >> 1), sh2 = 2 * j;
+    uint32_t ql[8], qh[8], scw;
+    float d;
+    {
+        const uint8_t* blk = base + (size_t) min(row0, n_out - 1) * row_bytes;
+        load_9(blk + qlo, ql); load_9(blk + qho, qh);
+        scw = *(const uint16_t*) (blk + sco); d = __half2float(*(const half*) (blk + 208));
+    }
+#pragma unroll 1
+    for (int r = 0; r < R; ++r) {
+        uint32_t nql[8], nqh[8], nscw;
+        float nd;
+        {
+            const uint8_t* blk = base + (size_t) min(row0 + r + 1, n_out - 1) * row_bytes;
+            load_9(blk + qlo, nql); load_9(blk + qho, nqh);
+            nscw = *(const uint16_t*) (blk + sco); nd = __half2float(*(const half*) (blk + 208));
+        }
+        int vv[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) vv[k] = (int) (((ql[k] >> sh4) & 0x0F0F0F0Fu) | (((qh[k] >> sh2) & 0x03030303u) << 4));   // code + 32
+        const int sc0 = (int) (int8_t) (scw & 0xFFu), sc1 = (int) (int8_t) (scw >> 8);
+        float v[NVC];
+#pragma unroll
+        for (int c = NC; c < NVC; ++c) v[c] = 0.0f;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int sa = STRATA_DP4A(vv[3], xv[c][3], STRATA_DP4A(vv[2], xv[c][2], STRATA_DP4A(vv[1], xv[c][1], STRATA_DP4A(vv[0], xv[c][0], 0)))) - xa[c];
+            const int sbb = STRATA_DP4A(vv[7], xv[c][7], STRATA_DP4A(vv[6], xv[c][6], STRATA_DP4A(vv[5], xv[c][5], STRATA_DP4A(vv[4], xv[c][4], 0)))) - xb[c];
+            v[c] = d * xd[c] * (float) (sc0 * sa + sc1 * sbb);
+        }
+        int idx = 0;
+        q6r_tree<NVC, 32>(v, lane, idx);
+        if ((lane & q6r_low_mask(NVC, 32)) == 0 && idx < NC) red[wave][r][idx] = v[0];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { ql[k] = nql[k]; qh[k] = nqh[k]; }
+        scw = nscw; d = nd;
+    }
+    __syncthreads();
+    if (g < R * NC) {
+        const int r = g / NC, c = g - (g / NC) * NC, row = row0 + r;
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < NW; ++ww) s += red[ww][r][c];
+        if (row < n_out) y[(size_t) c * n_out + row] = s;
+    }
+}
+bool q6r_on() { static const bool v = [] { const char* e = std::getenv("STRATA_MMVX_Q6R"); return e != nullptr && std::atoi(e) != 0; }(); return v; }
+template <int NC>
+void q6r_launch(const void* wt, const void* xq, float* y, int n_out, cudaStream_t s) {
+    constexpr int R = 16, K = 6144;
+    q6r_kernel<NC, R, K><<<(unsigned) ((n_out + R - 1) / R), K / 32, 0, s>>>((const uint8_t*) wt, (const Q81Block*) xq, y, n_out);
+}
+bool on();
+bool q6k(const void* wt, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!on() || n_in % 256 != 0 || n_in > 8192 || ncols < 2) return false;
+    static const bool fmt_on = [] { const char* e = std::getenv("STRATA_MMVX_FMT"); return e != nullptr && (std::atoi(e) & 8) != 0; }();
+    if (!fmt_on) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (q6r_on() && n_in == 6144 && ncols >= 2 && ncols <= 6) {
+        switch (ncols) {
+            case 2: q6r_launch<2>(wt, xq, y, n_out, s); return true;
+            case 3: q6r_launch<3>(wt, xq, y, n_out, s); return true;
+            case 4: q6r_launch<4>(wt, xq, y, n_out, s); return true;
+            case 5: q6r_launch<5>(wt, xq, y, n_out, s); return true;
+            default: q6r_launch<6>(wt, xq, y, n_out, s); return true;
+        }
+    }
+    switch (ncols) {
+        case 2: return q6k_nc<2>(wt, xq, y, n_in, n_out, s);
+        case 3: return q6k_nc<3>(wt, xq, y, n_in, n_out, s);
+        case 4: return q6k_nc<4>(wt, xq, y, n_in, n_out, s);
+        case 5: return q6k_nc<5>(wt, xq, y, n_in, n_out, s);
+        case 6: return q6k_nc<6>(wt, xq, y, n_in, n_out, s);
+        default: return false;
+    }
+}
+// The lanes a row by shape, measured on MI100 at 290 W with 4 columns (bench: us, the wave kernel first):
+//  Q3_K   K 2560: N 12288 76 -> 43 (TPR 4), 10240 65 -> 38 (5), 6144 40 -> 27 (4), 512 / 640 10.6 -> 9.4 (20); K 6144 N 2560 42 -> 31 (10)
+//  Q4_K   K 2560: N 12288 65 -> 52 (2), 10240 55 -> 48 (2); the other shapes were not faster (0: the wave kernel)
+//  Q5_K   N 248,320 (the head) 1413 -> 1197 (4); the other shapes were not faster
+//  IQ4_XS K 2560: N 12288 71 -> 45 (4), 10240 61 -> 35 (5), 6144 35 -> 25 (5); K 6144 N 2560 31.5 -> 28.4 (10)
+bool k32_retune();
+// After the Q4_K / Q5_K scale decode stopped spilling to scratch (2026-11-27, same integers): Q4_K K 2560 N 10240
+// 4 columns 52 -> 46 (5); Q5_K K 2560 N 10240 71 -> 49 (5, was the wave kernel); Q4_K K 6144 N 2560 4 / 5 columns
+// 47.5 / 49 -> 40 / 46 (10, was the wave kernel); the head 1.22 ms -> 0.75 (4, unchanged)
+int tpr_for(int type, int K, int N, int nc = 4) {
+    switch (type) {
+        case 11:
+            if (K == 2560) return N >= 12288 ? 4 : N >= 10240 ? 5 : N >= 6144 ? 4 : N <= 1024 ? 20 : 5;
+            return K == 6144 ? 10 : 0;
+        case 12:
+            if (K == 2560) return N >= 10240 ? (k32_retune() ? 5 : 2) : 0;
+            return K == 6144 && nc >= 4 && k32_retune() ? 10 : 0;
+        case 13: return N >= 65536 ? 4 : K == 2560 && N >= 10240 && k32_retune() ? 5 : 0;
+        case 23:
+            if (K == 2560) return N >= 12288 ? 4 : N >= 6144 ? 5 : 0;
+            return K == 6144 ? 10 : 0;
+        default: return 0;
+    }
+}
+// STRATA_MMVX_RETUNE=1: the Q4_K / Q5_K lane table measured after the spill fix (output-changing: another lane split
+// sums in another order, and two shapes leave the wave kernel)
+bool k32_retune() { static const bool v = [] { const char* e = std::getenv("STRATA_MMVX_RETUNE"); return e != nullptr && e[0] == '1'; }(); return v; }
+int tpr_env() { static const int v = [] { const char* e = std::getenv("STRATA_MMVX_TPR"); return e ? std::atoi(e) : 0; }(); return v; }
+template<int NC>
+bool q3k_nc(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int halves = n_in / 128;
+    const int want = tpr_env();
+    if (want != 0) {   // (STRATA_MMVX_TPR: a sweep knob)
+        switch (want) {
+            case 2: q3k_nt<NC, 2>(wt, xq, y, n_in, n_out, s); return true;
+            case 4: q3k_nt<NC, 4>(wt, xq, y, n_in, n_out, s); return true;
+            case 5: q3k_nt<NC, 5>(wt, xq, y, n_in, n_out, s); return true;
+            case 10: q3k_nt<NC, 10>(wt, xq, y, n_in, n_out, s); return true;
+            case 8: q3k_nt<NC, 8>(wt, xq, y, n_in, n_out, s); return true;
+            case 16: q3k_nt<NC, 16>(wt, xq, y, n_in, n_out, s); return true;
+            case 20: q3k_nt<NC, 20>(wt, xq, y, n_in, n_out, s); return true;
+            default: return false;
+        }
+    }
+    switch (tpr_for(11, n_in, n_out)) {
+        case 4: q3k_nt<NC, 4>(wt, xq, y, n_in, n_out, s); return true;
+        case 5: q3k_nt<NC, 5>(wt, xq, y, n_in, n_out, s); return true;
+        case 10: q3k_nt<NC, 10>(wt, xq, y, n_in, n_out, s); return true;
+        case 20: q3k_nt<NC, 20>(wt, xq, y, n_in, n_out, s); return true;
+        default: break;
+    }
+    return false;
+}
+// The formats with one scale a 32 values (Q4_K, Q5_K: scale and min; IQ4_XS: a signed scale): a lane takes half a superblock
+// (four 32-value subblocks).  sumi = the subblock's dp4a sum, as in vec_dot_q4_K / q5_K / iq4_xs_q8_1; the float order differs.
+// get_scale_min_k4 for subblock 4 h + jj, jj a compile-time 0..3: every byte from a fixed word of S (a runtime index
+// into S put the array in scratch: 92 / 124 bytes a lane for Q4_K / Q5_K), the same integers
+__device__ __forceinline__ void k4_scale_min_h(const uint32_t (&S)[3], int h, int jj, int& sc, int& m) {
+    const int b0 = (int) ((S[0] >> (8 * jj)) & 0xFF), b1 = (int) ((S[1] >> (8 * jj)) & 0xFF), b2 = (int) ((S[2] >> (8 * jj)) & 0xFF);
+    const int sl = b0 & 63, ml = b1 & 63;
+    const int sh = (b2 & 0xF) | ((b0 >> 6) << 4), mh = (b2 >> 4) | ((b1 >> 6) << 4);
+    sc = h ? sh : sl; m = h ? mh : ml;
+}
+struct FQ4K {
+    static constexpr int BYTES = 144; static constexpr bool MIN = true;
+    uint32_t q[16], S[3]; float d, dmin; int h;
+    __device__ void load(const uint8_t* blk, int hh) {
+        h = hh;
+        const u32x4a* p = (const u32x4a*) (blk + 16 + 64 * h);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const u32x4a v = p[i]; q[4 * i] = v.x; q[4 * i + 1] = v.y; q[4 * i + 2] = v.z; q[4 * i + 3] = v.w; }
+        const uint32_t* w = (const uint32_t*) blk;
+        const half2 dm = *(const half2*) blk;
+        d = __low2float(dm); dmin = __high2float(dm);
+        S[0] = w[1]; S[1] = w[2]; S[2] = w[3];
+    }
+    __device__ void get(int jj, int (&v)[8]) const {   // subblock 4h + jj: group jj / 2 of the half, nibble jj % 2
+        const int g = jj >> 1, sh = 4 * (jj & 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = (int) ((q[8 * g + k] >> sh) & 0x0F0F0F0Fu);
+    }
+    __device__ void scale(int jj, int& sc, int& m) const { k4_scale_min_h(S, h, jj, sc, m); }
+};
+struct FQ5K {
+    static constexpr int BYTES = 176; static constexpr bool MIN = true;
+    uint32_t q[16], qh[8], S[3]; float d, dmin; int h;
+    __device__ void load(const uint8_t* blk, int hh) {
+        h = hh;
+        const u32x4a* p = (const u32x4a*) (blk + 48 + 64 * h);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const u32x4a v = p[i]; q[4 * i] = v.x; q[4 * i + 1] = v.y; q[4 * i + 2] = v.z; q[4 * i + 3] = v.w; }
+        const u32x4a* ph = (const u32x4a*) (blk + 16);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) { const u32x4a v = ph[i]; qh[4 * i] = v.x; qh[4 * i + 1] = v.y; qh[4 * i + 2] = v.z; qh[4 * i + 3] = v.w; }
+        const uint32_t* w = (const uint32_t*) blk;
+        const half2 dm = *(const half2*) blk;
+        d = __low2float(dm); dmin = __high2float(dm);
+        S[0] = w[1]; S[1] = w[2]; S[2] = w[3];
+    }
+    __device__ void get(int jj, int (&v)[8]) const {
+        const int g = jj >> 1, sh = 4 * (jj & 1), jb = 4 * h + jj;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = (int) (((q[8 * g + k] >> sh) & 0x0F0F0F0Fu) | (((qh[k] >> jb) & 0x01010101u) << 4));
+    }
+    __device__ void scale(int jj, int& sc, int& m) const { k4_scale_min_h(S, h, jj, sc, m); }
+};
+struct FIQ4XS {
+    static constexpr int BYTES = 136; static constexpr bool MIN = false;
+    uint32_t q[16]; uint32_t sl, shh; float d; float dmin; int h; uint32_t t0, t1, t2, t3;
+    __device__ void load(const uint8_t* blk, int hh) {
+        h = hh;
+        const u32x4a* p = (const u32x4a*) (blk + 8 + 64 * h);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const u32x4a v = p[i]; q[4 * i] = v.x; q[4 * i + 1] = v.y; q[4 * i + 2] = v.z; q[4 * i + 3] = v.w; }
+        const uint32_t* w = (const uint32_t*) blk;
+        const uint32_t w0 = w[0];
+        d = __half2float(__ushort_as_half((uint16_t) (w0 & 0xFFFFu)));
+        shh = w0 >> 16; sl = w[1]; dmin = 0.0f;
+        const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+        t0 = v32[0]; t1 = v32[1]; t2 = v32[2]; t3 = v32[3];
+    }
+    __device__ __forceinline__ uint32_t lut(uint32_t n) const {   // four nibbles (one a byte, 0..15) -> four int8 codebook values
+        const uint32_t lo = __builtin_amdgcn_perm(t1, t0, n & 0x07070707u), hi = __builtin_amdgcn_perm(t3, t2, n & 0x07070707u);
+        return __builtin_amdgcn_perm(hi, lo, 0x03020100u | ((n & 0x08080808u) >> 1));
+    }
+    __device__ void get(int jj, int (&v)[8]) const {   // subblock ib = 4h + jj: qs bytes 16 jj .. of the half: low nibbles 0..15, high 16..31
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t b = q[4 * jj + k];
+            v[k] = (int) lut(b & 0x0F0F0F0Fu);
+            v[4 + k] = (int) lut((b >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    __device__ void scale(int jj, int& sc, int& m) const {
+        const int ib = 4 * h + jj;
+        sc = (int) (((sl >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xF) | (((shh >> (2 * ib)) & 3) << 4)) - 32;
+        m = 0;
+    }
+};
+#ifndef STRATA_MMVX_KJJ
+#define STRATA_MMVX_KJJ 4
+#endif
+constexpr int KJJ = STRATA_MMVX_KJJ;
+template<class F, int NC, int TPR, int NT>
+__global__ void __launch_bounds__(NT) k32_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out) {
+    constexpr int RPB = NT / TPR;
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int nb32 = n_in / 32;
+    int8_t* xs = (int8_t*) smem;
+    float* xd = (float*) (smem + (size_t) NC * n_in);
+    int* x32 = (int*) (xd + (size_t) NC * nb32);
+    float* red = (float*) (x32 + (size_t) NC * nb32);
+    const int t = threadIdx.x;
+    for (int i = t; i < NC * nb32; i += NT) {
+        const Q81Block& b = x[i];
+        const u32x4a* q = (const u32x4a*) b.qs;
+        const u32x4a a0 = q[0], a1 = q[1];
+        *(uint4*) (xs + (size_t) i * 32) = make_uint4(a0.x, a0.y, a0.z, a0.w);
+        *(uint4*) (xs + (size_t) i * 32 + 16) = make_uint4(a1.x, a1.y, a1.z, a1.w);
+        xd[i] = __low2float(b.ds);
+        if constexpr (F::MIN) {
+            int sm = 0;
+            sm = STRATA_DP4A((int) a0.x, 0x01010101, sm); sm = STRATA_DP4A((int) a0.y, 0x01010101, sm);
+            sm = STRATA_DP4A((int) a0.z, 0x01010101, sm); sm = STRATA_DP4A((int) a0.w, 0x01010101, sm);
+            sm = STRATA_DP4A((int) a1.x, 0x01010101, sm); sm = STRATA_DP4A((int) a1.y, 0x01010101, sm);
+            sm = STRATA_DP4A((int) a1.z, 0x01010101, sm); sm = STRATA_DP4A((int) a1.w, 0x01010101, sm);
+            x32[i] = sm;
+        }
+    }
+    __syncthreads();
+    const int r = t / TPR, sub = t % TPR;
+    const int row = (int) blockIdx.x * RPB + r;
+    const int halves = n_in / 128;
+    const size_t row_bytes = (size_t) (n_in / 256) * F::BYTES;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    if (r < RPB && row < n_out) {
+        for (int hv = sub; hv < halves; hv += TPR) {
+            const int sb = hv >> 1;
+            F f;
+            f.load(w + (size_t) row * row_bytes + (size_t) sb * F::BYTES, hv & 1);
+            float part[NC], pm[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) { part[c] = 0.0f; pm[c] = 0.0f; }
+#pragma unroll KJJ
+            for (int jj = 0; jj < 4; ++jj) {
+                int v[8];
+                f.get(jj, v);
+                int sc, m;
+                f.scale(jj, sc, m);
+                const int b32 = 4 * hv + jj;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int4* xp = (const int4*) (xs + (size_t) c * n_in + (size_t) b32 * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    int si = STRATA_DP4A(v[0], xa.x, 0);
+                    si = STRATA_DP4A(v[1], xa.y, si); si = STRATA_DP4A(v[2], xa.z, si); si = STRATA_DP4A(v[3], xa.w, si);
+                    si = STRATA_DP4A(v[4], xb.x, si); si = STRATA_DP4A(v[5], xb.y, si); si = STRATA_DP4A(v[6], xb.z, si); si = STRATA_DP4A(v[7], xb.w, si);
+                    const float d8 = xd[c * nb32 + b32];
+                    part[c] = fmaf(d8, (float) (sc * si), part[c]);
+                    if constexpr (F::MIN) pm[c] = fmaf(d8, (float) (m * x32[c * nb32 + b32]), pm[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                acc[c] = fmaf(f.d, part[c], acc[c]);
+                if constexpr (F::MIN) acc[c] = fmaf(-f.dmin, pm[c], acc[c]);
+            }
+        }
+    }
+    if (r < RPB) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) red[(c * RPB + r) * TPR + sub] = acc[c];
+    }
+    __syncthreads();
+    for (int i = t; i < NC * RPB; i += NT) {
+        const int c = i / RPB, rr = i % RPB;
+        const int orow = (int) blockIdx.x * RPB + rr;
+        if (orow >= n_out) continue;
+        float v = 0.0f;
+        for (int k = 0; k < TPR; ++k) v += red[i * TPR + k];
+        y[(size_t) c * n_out + orow] = v;
+    }
+}
+template<class F, int NC, int TPR>
+void k32_launch(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr int NT = 256, RPB = NT / TPR;
+    const size_t sh = (size_t) NC * n_in + (size_t) NC * (n_in / 32) * 8 + (size_t) NC * RPB * TPR * 4;
+    k32_kernel<F, NC, TPR, NT><<<(unsigned) ((n_out + RPB - 1) / RPB), NT, sh, s>>>((const uint8_t*) wt, (const Q81Block*) xq, y, n_in, n_out);
+}
+template<class F, int NC>
+bool k32_nc(const void* wt, const void* xq, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int halves = n_in / 128;
+    switch (tpr_env()) {
+        case 2: k32_launch<F, NC, 2>(wt, xq, y, n_in, n_out, s); return true;
+        case 4: k32_launch<F, NC, 4>(wt, xq, y, n_in, n_out, s); return true;
+        case 5: k32_launch<F, NC, 5>(wt, xq, y, n_in, n_out, s); return true;
+        case 10: k32_launch<F, NC, 10>(wt, xq, y, n_in, n_out, s); return true;
+        case 8: k32_launch<F, NC, 8>(wt, xq, y, n_in, n_out, s); return true;
+        case 16: k32_launch<F, NC, 16>(wt, xq, y, n_in, n_out, s); return true;
+        case 20: k32_launch<F, NC, 20>(wt, xq, y, n_in, n_out, s); return true;
+        case 0: break;
+        default: return false;
+    }
+    if (NC == 1) return false;   // one column: the wave kernel (IQ4_XS 27.5 -> 34 us, the Q5_K draft head 257 -> 590 us here)
+    const int type = F::BYTES == 144 ? 12 : F::BYTES == 176 ? 13 : 23;
+    switch (tpr_for(type, n_in, n_out, NC)) {
+        case 2: k32_launch<F, NC, 2>(wt, xq, y, n_in, n_out, s); return true;
+        case 4: k32_launch<F, NC, 4>(wt, xq, y, n_in, n_out, s); return true;
+        case 5: k32_launch<F, NC, 5>(wt, xq, y, n_in, n_out, s); return true;
+        case 10: k32_launch<F, NC, 10>(wt, xq, y, n_in, n_out, s); return true;
+        default: break;
+    }
+    return false;
+}
+bool on();
+template<class F>
+bool k32(const void* wt, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!on() || n_in % 256 != 0 || n_in > 8192) return false;
+    static const bool fmt_on = [] {   // STRATA_MMVX_FMT: a mask of the formats (1 Q4_K, 2 Q5_K, 4 IQ4_XS; default all)
+        const char* e = std::getenv("STRATA_MMVX_FMT"); const int mask = e ? std::atoi(e) : 7;
+        const int bit = F::BYTES == 144 ? 1 : F::BYTES == 176 ? 2 : 4;
+        return (mask & bit) != 0;
+    }();
+    if (!fmt_on) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: return k32_nc<F, 1>(wt, xq, y, n_in, n_out, s);
+        case 2: return k32_nc<F, 2>(wt, xq, y, n_in, n_out, s);
+        case 3: return k32_nc<F, 3>(wt, xq, y, n_in, n_out, s);
+        case 4: return k32_nc<F, 4>(wt, xq, y, n_in, n_out, s);
+        case 5: return k32_nc<F, 5>(wt, xq, y, n_in, n_out, s);
+        case 6: return k32_nc<F, 6>(wt, xq, y, n_in, n_out, s);
+        default: return false;
+    }
+}
+bool on() { static const bool v = [] { const char* e = std::getenv("STRATA_MMVX"); return e != nullptr && e[0] == '1'; }(); return v; }
+bool q3k(const void* wt, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!on() || n_in % 256 != 0 || n_in > 8192) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: return q3k_nc<1>(wt, xq, y, n_in, n_out, s);
+        case 2: return q3k_nc<2>(wt, xq, y, n_in, n_out, s);
+        case 3: return q3k_nc<3>(wt, xq, y, n_in, n_out, s);
+        case 4: return q3k_nc<4>(wt, xq, y, n_in, n_out, s);
+        case 5: return q3k_nc<5>(wt, xq, y, n_in, n_out, s);
+        case 6: return q3k_nc<6>(wt, xq, y, n_in, n_out, s);
+        default: return false;
+    }
+}
+}  // namespace mmvx
+#endif
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
@@ -3573,11 +4264,31 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 11:
+#if defined(STRATA_HIP_GFX906)
+        if (mmvx::q3k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+#endif
+        native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 12:
+#if defined(STRATA_HIP_GFX906)
+        if (mmvx::k32<mmvx::FQ4K>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+#endif
+        native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 13:
+#if defined(STRATA_HIP_GFX906)
+        if (mmvx::k32<mmvx::FQ5K>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+#endif
+        native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 14:
+#if defined(STRATA_HIP_GFX906)
+        if (mmvx::q6k(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+#endif
+        native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 23:
+#if defined(STRATA_HIP_GFX906)
+        if (mmvx::k32<mmvx::FIQ4XS>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+#endif
+        native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

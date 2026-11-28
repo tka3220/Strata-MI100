@@ -406,4 +406,32 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     return set;
 }
 
+std::vector<std::pair<std::string, std::string>> gfx908_default_env(const char* gcn_arch) {
+    if (!strata::kernels::gfx_arch_is(gcn_arch, "gfx908")) return {};
+    const char* off = std::getenv("STRATA_GFX908_DEFAULTS");
+    if (off != nullptr && off[0] == '0') return {};
+    // MI100 (one card, 200 W cap), Qwen3.8-Flash-Next Q2_0 native pack, 1,539-token prompt, 256 new tokens, --spec 4, the
+    // experts resident from a RAM arena; the output token md5 identical with and without each switch (fixed and auto cache):
+    return {
+        {"STRATA_ATTN_LANECELL", "1"},   // the prompt / verify attention scores one cell per thread: attn_chunk 167 -> 120 ms, prompt 1,023 -> 1,105 tok/s (3 runs each)
+        {"STRATA_GDN_HEAD", "1"},        // the GDN recurrence four lanes a column: 99 -> 85 ms of the prompt (kernel trace)
+        {"STRATA_GR_DOWN_TG", "1"},      // the HC down read one token a block row (41 -> 41 x T blocks): decode 40.2 -> 38.7 ms a round (2 runs each)
+    };
+}
+
+std::vector<std::string> apply_gfx908_defaults(const char* gcn_arch) {
+    std::vector<std::string> set;
+    for (const auto& kv : gfx908_default_env(gcn_arch)) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins
+        set_default(kv);
+        set.push_back(kv.first);
+    }
+    if (!set.empty()) {
+        std::fprintf(stderr, "strata: gfx908 (MI100): %zu exact speed switches on by default (STRATA_GFX908_DEFAULTS=0 turns them off; a switch you set is kept): ", set.size());
+        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+    return set;
+}
+
 }  // namespace strata::core

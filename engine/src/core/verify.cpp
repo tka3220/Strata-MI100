@@ -1123,7 +1123,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-        arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
+        arg_scratch_ = b.take<uint8_t>(std::max(strata::kernels::argmax_rows_scratch_bytes((int) T),
+                                                strata::kernels::pick_rows_scratch_bytes((int) T)));   // STRATA_VERIFY_PICK
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
@@ -2462,11 +2463,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+            // STRATA_NO_PCIE_PASS=1 (opt-in, HIP): the pool gives the PCIe share nothing (expert_source.cpp), so its wait,
+            // staging copy and grouped launch (7 kernels of ~3.5 us each, a layer) are left out of the graph
+            static const bool no_pcie_pass = [] { const char* v = std::getenv("STRATA_NO_PCIE_PASS"); return v && std::atoi(v) == 1; }();
+            const bool pcie_pass = !(no_pcie_pass && !device_plan_ && m_bal_ == nullptr);
+            if (!pcie_pass) {
+            } else if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+            if (pcie_pass && sink_.pcie_mode == 2) {               // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
@@ -2476,7 +2482,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            if (pcie_pass) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -2686,7 +2692,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
+        static const bool verify_pick = [] { const char* v = std::getenv("STRATA_VERIFY_PICK"); return v != nullptr && std::atoi(v) == 1; }();
+        if (verify_pick) {   // STRATA_VERIFY_PICK=1 (opt-in, MI100): pick_rows, many blocks a row, wave64 safe (bitwise the argmax)
+            pick_rows(head_logits_, T, (int) n_vocab_, m_out_, nullptr, arg_scratch_, cs);
+        } else if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
             SamplerParams sp;
@@ -3639,6 +3648,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
+        { const double wl = std::chrono::duration<double, std::milli>(b - a).count(); if (wl > max_wait_ms) { max_wait_ms = wl; max_wait_layer = 1000 + k; } }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -3776,6 +3786,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 std::fwrite(&hpos, sizeof hpos, 1, lf);
                 std::fwrite(h.data(), sizeof(float), h.size(), lf);
                 std::fflush(lf);
+                // STRATA_LOGITS_DUMP_TOKENS=<path>: the window's input tokens with each record {int64 position, int32 T, T x int32}
+                if (static std::FILE* tf = std::getenv("STRATA_LOGITS_DUMP_TOKENS") ? std::fopen(std::getenv("STRATA_LOGITS_DUMP_TOKENS"), "wb") : nullptr; tf) {
+                    const int32_t tt = T;
+                    std::fwrite(&hpos, sizeof hpos, 1, tf);
+                    std::fwrite(&tt, sizeof tt, 1, tf);
+                    std::fwrite(tokens, sizeof(int32_t), (size_t) T, tf);
+                    std::fflush(tf);
+                }
             } else {
                 static bool said = false;
                 if (!said) {
@@ -5491,6 +5509,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             return 0;
         }
         const Clock::time_point b = Clock::now();
+        { const double wl = now_ms() - fl_since_ms_; if (wl > max_wait_ms) { max_wait_ms = wl; max_wait_layer = l; } }
         ms_wait += now_ms() - fl_since_ms_;
         const int grp = (int) (fl_k_ % G);
         cur_layer_ = want - 1;

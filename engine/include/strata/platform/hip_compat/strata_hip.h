@@ -130,6 +130,8 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamCreateWithPriority hipStreamCreateWithPriority
+#define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamQuery hipStreamQuery
@@ -197,7 +199,24 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
 #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
-#define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
+// An xor shuffle by a constant 1, 2, 4, 8 or 16 inside its width moves the same 32-bit value as ds_bpermute, without
+// the LDS round trip: DPP quad_perm (1, 2), DPP row_ror:8 (8: a 16-lane row rotated by 8 is lane ^ 8), ds_swizzle in
+// its bit mode (4, 16: lane ^ m within 32).  Other masks, widths and types keep __shfl_xor.
+template <typename T>
+static __device__ __forceinline__ T strata_shfl_xor(T var, int mask, int width) {
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(mask) && __builtin_constant_p(width) && mask < width) {
+            const int v = __builtin_bit_cast(int, var);
+            if (mask == 1) return __builtin_bit_cast(T, __builtin_amdgcn_mov_dpp(v, 0xB1, 0xF, 0xF, false));
+            if (mask == 2) return __builtin_bit_cast(T, __builtin_amdgcn_mov_dpp(v, 0x4E, 0xF, 0xF, false));
+            if (mask == 8) return __builtin_bit_cast(T, __builtin_amdgcn_mov_dpp(v, 0x128, 0xF, 0xF, false));
+            if (mask == 4) return __builtin_bit_cast(T, __builtin_amdgcn_ds_swizzle(v, 0x101F));
+            if (mask == 16) return __builtin_bit_cast(T, __builtin_amdgcn_ds_swizzle(v, 0x401F));
+        }
+    }
+    return __shfl_xor(var, mask, width);
+}
+#define __shfl_xor_sync(mask, var, lanemask, ...) strata_shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
 // STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
 #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
 #define STRATA_SHFL_W_I(d, a, b, ...) b

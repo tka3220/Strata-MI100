@@ -465,14 +465,15 @@ __device__ __forceinline__ const uint32_t* i8_grid_src() {
 // GG (TUNE-0216, Volta): the codebook grid is read from global memory (L1-cached) instead of being staged in shared memory, so that a tile of a big-grid format
 // (IQ2_S 8 KB, IQ2_XS 4 KB, IQ1_M 8 KB) fits two blocks into a Volta multiprocessor's 96 KB.  The same grid words are read: the output is bit-identical.
 __host__ __device__ constexpr bool i8_gg_type(int t) { return i8_grid_words(t) > 512; }
-template <int T, int TM, bool GG = false>
+template <int T, int TM, bool GG = false, int NB = 2>
 struct I8Smem {
     static constexpr int BM = 16 * TM;
     static constexpr int GW = GG ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int SZ_W = 64 * I8_LD, SZ_A = BM * I8_LD, SZ_R = 64 * I8_RS, SZ_D = BM * 4, SZ_S = i8_min_type(T) ? BM * 4 : 0;   // SZ_S: the activation sums of the minimum formats
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
-                         total = (o_s + 2 * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
+    // NB: stage buffers (2: the next stage is stored while this one computes; 1: MI100's single-buffered MFMA tile, STRATA_I8_SB)
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_s = o_d + NB * SZ_D, o_src = o_s + NB * SZ_S,
+                         total = (o_s + NB * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
@@ -539,12 +540,22 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
 // rows tx + 16 (2 half + i2)) and one entry of each 8-entry slice (entry ty % 8 + 8 js), so a block with 6 entries runs one slice with all 256 threads busy
 // where the 16-entry slice left 10 of 16 entry rows computing nothing.  Every (row, entry) accumulates the same terms in the same order: bit-identical output.
 // The gate/up epilogue needs the gate (row pair 0) and up (row pair 1) values of one entry together: the up half hands them over through shared memory.
-template <int T, bool GU, int TM, bool NR, bool GG = false>
+// MF (MI100, gfx908): the integer dot of every (row, entry, 32-value sub-block) by v_mfma_i32_16x16x16i8 instead of dp4a.  Wave w of the block owns
+// weight rows 16 w .. 16 w + 15 of the tile and every 16-entry slice; the two 16-value halves of a sub-block are one MFMA each (the two-scale formats
+// keep the halves apart, the others chain them).  The integer sums are exact either way, and each one is scaled and added by the same fmaf in the same
+// sub-block order as the dp4a loop, so every (row, entry) sum has the same bits.  After the last stage the sums go through shared memory to the dp4a
+// layout (thread rows tx + 16 i, entries ty + 16 j) and the epilogue is the plain kernel's.  STRATA_I8_MFMA=0: off (default on for gfx908).
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+#define STRATA_I8_MFMA_DEV 1
+#endif
+typedef int i8_v4i __attribute__((ext_vector_type(4)));
+template <int T, bool GU, int TM, bool NR, bool GG = false, bool MF = false, int NB = 2>
 __global__ void __launch_bounds__(I8_NT)
 i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
-    using SM = I8Smem<T, TM, GG>;
+    using SM = I8Smem<T, TM, GG, NB>;
+    static_assert(NB == 2 || (NB == 1 && MF), "the single-buffered tile is the MFMA form's (its epilogue's 64 x BM floats fit the one W + A stage)");
     constexpr int BM = SM::BM;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
@@ -667,6 +678,11 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     for (int j = 0; j < NJ; ++j)
 #pragma unroll
         for (int i = 0; i < NI; ++i) acc[j][i] = 0.0f;
+    float mfacc[MF ? TM : 1][4];   // MF: rows 16 w + 4 (lane / 16) + q, entry 16 j + lane % 16
+#pragma unroll
+    for (int j = 0; j < (MF ? TM : 1); ++j)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) mfacc[j][q] = 0.0f;
 
     uint32_t wraw[I8NR<T>], ar[9];
 #pragma unroll
@@ -681,14 +697,56 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     __syncthreads();
     if (bisect == 7) return;
     for (int st = 0; st < ns; ++st) {
-        const int b = st & 1;
+        const int b = NB == 2 ? (st & 1) : 0;
         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
         const uint32_t* const W = s_w + b * SM::SZ_W;
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
         const float* const Sb = s_as + b * SM::SZ_D;   // (the minimum formats' activation sums; unused otherwise)
-        if constexpr (NR) {
+        if constexpr (MF) {
+#if defined(STRATA_I8_MFMA_DEV)
+            const int wv_ = tid >> 6, ln = tid & 63, lr = ln & 15, lk = ln >> 4;
+            const int arow_w = 16 * wv_ + lr;                 // the A operand's weight row of this lane
+            for (int blk = 0; blk < 4; ++blk) {
+                const int wa0 = (int) W[arow_w * I8_LD + blk * 8 + lk], wa1 = (int) W[arow_w * I8_LD + blk * 8 + 4 + lk];
+                uint4 rc[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) rc[q] = *(const uint4*) (Rb + (16 * wv_ + 4 * lk + q) * I8_RS + blk * 4);
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+                    if (16 * j >= nv) break;   // uniform
+                    const int ent = 16 * j + lr;
+                    const int b0 = (int) Ab[ent * I8_LD + blk * 8 + lk], b1 = (int) Ab[ent * I8_LD + blk * 8 + 4 + lk];
+                    const float ax = Db[ent * 4 + blk];
+                    const i8_v4i z = {0, 0, 0, 0};
+                    if constexpr (i8_two_scales(T)) {
+                        const i8_v4i s0 = __builtin_amdgcn_mfma_i32_16x16x16i8(wa0, b0, z, 0, 0, 0);
+                        const i8_v4i s1 = __builtin_amdgcn_mfma_i32_16x16x16i8(wa1, b1, z, 0, 0, 0);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const int t = __mul24(s1[q], (int) rc[q].y) + __mul24(s0[q], (int) rc[q].x);
+                            mfacc[j][q] = fmaf((float) t, __uint_as_float(rc[q].z) * ax, mfacc[j][q]);
+                            if constexpr (i8_min_type(T)) mfacc[j][q] = fmaf(__uint_as_float(rc[q].w), Sb[ent * 4 + blk], mfacc[j][q]);
+                        }
+                    } else {
+                        const i8_v4i s = __builtin_amdgcn_mfma_i32_16x16x16i8(wa1, b1, __builtin_amdgcn_mfma_i32_16x16x16i8(wa0, b0, z, 0, 0, 0), 0, 0, 0);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            int t;
+                            if constexpr (i8_unit_scale(T)) t = s[q];
+                            else if constexpr (i8_wide_scale(T)) t = s[q] * (int) rc[q].x;
+                            else t = __mul24(s[q], (int) rc[q].x);
+                            mfacc[j][q] = fmaf((float) t, __uint_as_float(rc[q].z) * ax, mfacc[j][q]);
+                            if constexpr (i8_min_type(T)) mfacc[j][q] = fmaf(__uint_as_float(rc[q].w), Sb[ent * 4 + blk], mfacc[j][q]);
+                        }
+                    }
+                }
+            }
+#else
+            __trap();
+#endif
+        } else if constexpr (NR) {
             I8_PRAGMA_UNROLL(I8_BLK_UNROLL)
             for (int blk = 0; blk < 4; ++blk) {
                 uint4 rc[2], wv[2][2];
@@ -760,10 +818,29 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             }
         }
         }
-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        if constexpr (NB == 2) {
+            if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        } else if (st + 1 < ns) {
+            __syncthreads();   // every wave is done with the one stage buffer
+            store_w(0, st + 1, wraw);
+            store_a(0, ar);
+        }
         __syncthreads();
     }
 
+    if constexpr (MF) {   // the MFMA sums to the dp4a layout through shared memory (the stage buffers are free after the loop's last barrier)
+        float* const ex = (float*) s_w;   // [64 rows][BM entries]
+        const int wv_ = tid >> 6, ln = tid & 63, lr = ln & 15, lk = ln >> 4;
+#pragma unroll
+        for (int j = 0; j < TM; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) ex[(16 * wv_ + 4 * lk + q) * BM + 16 * j + lr] = mfacc[j][q];
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < TM; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[j][i] = ex[(tx + 16 * i) * BM + ty + 16 * j];
+    }
     // epilogues
     if constexpr (NR) {
         if constexpr (GU) {
@@ -842,6 +919,428 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- MI100 (gfx908): the Q2_0 tile kernel on MFMA with register-fed weights
+// q20m_kernel: the tiles, entries, activation staging and epilogue of i8_kernel (TM 2..4, 64 weight rows x 16 TM entries), but the weights never go
+// through shared memory: lane (lr = lane % 16, lk = lane / 16) of wave w loads, for weight row 16 w + lr, only the two code words its MFMA A operand
+// needs (dwords lk and 4 + lk of each 32-value sub-block), decodes them with i8_convert's Q2_0 byte-table expressions, and the four rows of its MFMA
+// output (16 w + 4 lk + q) read their block scale d directly.  The i8_kernel tile kept ~39 KB of shared memory (one block per 64 KB CU on MI100, one
+// wave per SIMD, every stage's latency exposed); this one keeps the activations only (10-20 KB).  Same int8 codes, same exact integer sums, the same
+// fmaf per (row, entry, sub-block) in the same order: bit-identical to i8_kernel.
+#ifndef Q20M_WPE
+#define Q20M_WPE 3
+#endif
+// shared memory: two stages of activations [BM entries][Q20M_LDA words: the stage's four q8_1 blocks as they are, d then 8 code words each],
+// two stages of weights [64 rows][9 words: the row's two Q2_0 blocks as they are], the entry rows
+constexpr int Q20M_LDA = 37, Q20M_LDW = 9;
+template <bool GU, int TM>
+__global__ void __launch_bounds__(I8_NT) __attribute__((amdgpu_waves_per_eu(Q20M_WPE, Q20M_WPE)))
+q20m_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
+            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
+#if defined(STRATA_I8_MFMA_DEV)
+    constexpr int BM = 16 * TM, SZ_A = BM * Q20M_LDA, SZ_W = 64 * Q20M_LDW;
+    constexpr int NA = (BM * 36 + I8_NT - 1) / I8_NT;      // activation words a thread moves per stage
+    constexpr int NW = (64 * 9 + I8_NT - 1) / I8_NT;       // weight words a thread moves per stage (3)
+    extern __shared__ uint4 i8_dyn[];
+    uint32_t* const smem = (uint32_t*) i8_dyn;
+    uint32_t* const s_a = smem;                             // 2 x SZ_A
+    uint32_t* const s_w = smem + 2 * SZ_A;                  // 2 x SZ_W
+    int* const s_srcv = (int*) (smem + 2 * SZ_A + 2 * SZ_W);
+    const int ng = *n_groups;
+    const int ti = blockIdx.x;
+    if (ti >= tile_off[ng]) return;
+    int lo = 0, hi = ng - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (tile_off[mid] <= ti) lo = mid; else hi = mid - 1;
+    }
+    const int g = lo;
+    const int e_lo = grp_start[g] + (ti - tile_off[g]) * BM;
+    const int e_hi = min(grp_start[g + 1], e_lo + BM);
+    const int nv = e_hi - e_lo;
+    I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int K = GU ? (int) L.n_embd : (int) L.n_ff;
+    const int ns = K / I8_KS;
+    const size_t wrb = GU ? L.gu_row : L.d_row;
+    if (tid < BM) s_srcv[tid] = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : 0;   // (an empty entry reads row 0; never written out)
+    __syncthreads();
+    // this thread's words of a stage: weights w = tid + 256 i (row w / 9, word w % 9), activations a = tid + 256 i (entry a / 36, word a % 36)
+    uint32_t wgo[NW], ago[NA];
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        const int w = tid + I8_NT * i, row = min(w / 9, 63), wd = w % 9;
+        size_t ro;
+        if constexpr (GU) ro = (row >= 32 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 32 + (row & 31)) * wrb;
+        else ro = L.down_off + (size_t) (blockIdx.y * 64 + row) * wrb;
+        wgo[i] = (uint32_t) ro + 4u * (uint32_t) wd;
+    }
+    const size_t arow = (size_t) ((K / 32) * 36);
+#pragma unroll
+    for (int i = 0; i < NA; ++i) {
+        const int a = tid + I8_NT * i, ent = min(a / 36, BM - 1), wd = a % 36;
+        ago[i] = (uint32_t) ((size_t) s_srcv[ent] * arow + 4u * (uint32_t) wd);
+    }
+    I8P const abase = I8_GPTR(A);
+    uint32_t rw[NW], ra[NA];
+#define Q20M_LOAD(ST)                                                                                                       \
+    do {                                                                                                                    \
+        _Pragma("unroll") for (int i_ = 0; i_ < NW; ++i_)                                                                  \
+            if (tid + I8_NT * i_ < 64 * 9) rw[i_] = i8_ldw(blob + 36u * (uint32_t) (ST) + wgo[i_]);                       \
+        _Pragma("unroll") for (int i_ = 0; i_ < NA; ++i_)                                                                  \
+            if (tid + I8_NT * i_ < BM * 36) ra[i_] = i8_ldw(abase + (size_t) (ST) * 144 + ago[i_]);                       \
+    } while (0)
+#define Q20M_STORE(B)                                                                                                       \
+    do {                                                                                                                    \
+        _Pragma("unroll") for (int i_ = 0; i_ < NW; ++i_) {                                                                \
+            const int w_ = tid + I8_NT * i_;                                                                                \
+            if (w_ < 64 * 9) s_w[(B) * SZ_W + (w_ / 9) * Q20M_LDW + w_ % 9] = rw[i_];                                       \
+        }                                                                                                                   \
+        _Pragma("unroll") for (int i_ = 0; i_ < NA; ++i_) {                                                                \
+            const int a_ = tid + I8_NT * i_;                                                                                \
+            if (a_ < BM * 36) s_a[(B) * SZ_A + (a_ / 36) * Q20M_LDA + a_ % 36] = ra[i_];                                    \
+        }                                                                                                                   \
+    } while (0)
+    const int wv = tid >> 6, ln = tid & 63, lr = ln & 15, lk = ln >> 4;
+    float facc[TM][4];
+#pragma unroll
+    for (int j = 0; j < TM; ++j)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) facc[j][q] = 0.0f;
+    Q20M_LOAD(0);
+    Q20M_STORE(0);
+    __syncthreads();
+    for (int st = 0; st < ns; ++st) {
+        const int b = st & 1;
+        if (st + 1 < ns) Q20M_LOAD(st + 1);
+        const uint32_t* const Ab = s_a + b * SZ_A;
+        const uint8_t* const Wr = (const uint8_t*) (s_w + b * SZ_W + (16 * wv + lr) * Q20M_LDW);   // this lane's A row, as bytes
+        const uint16_t* Wd[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) Wd[q] = (const uint16_t*) (s_w + b * SZ_W + (16 * wv + 4 * lk + q) * Q20M_LDW);
+            // (each entry slice's MFMA pair is consumed before the next is issued.  Written with all slices' pairs in flight first, ROCm 7.2's
+            // compiler gave one MFMA a destination that partly overlapped its zero source (a[1:4] <- .. a[0:3]) and the sums depended on timing;
+            // native_i8_parity's three-run check caught it.)
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            // sub-block blk: Q2_0 block blk / 2 (bytes 18 (blk / 2) ..: d, then 16 code bytes), half blk % 2 (code bytes 8 (blk % 2) ..);
+            // i8_convert<42>'s dword k of the sub-block is the four codes of code byte k, in order: k = lk and 4 + lk for this lane
+            const int cb = 18 * (blk >> 1) + 2 + 8 * (blk & 1) + lk;
+            int wa[2];
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const uint32_t c = Wr[cb + 4 * x];
+                uint32_t y = (c | (c << 12)) & 0x000F000Fu;
+                y = (y | (y << 6)) & 0x03030303u;
+                wa[x] = (int) __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, y);
+            }
+            float base[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) base[q] = i8_half(Wd[q][9 * (blk >> 1)]);
+#pragma unroll
+            for (int j = 0; j < TM; ++j) {
+                if (16 * j >= nv) break;   // uniform
+                const uint32_t* const ap = Ab + (16 * j + lr) * Q20M_LDA + 9 * blk;
+                const float ax = __uint_as_float(ap[0]);
+                const i8_v4i z = {0, 0, 0, 0};
+                const i8_v4i sum = __builtin_amdgcn_mfma_i32_16x16x16i8(wa[1], (int) ap[5 + lk], __builtin_amdgcn_mfma_i32_16x16x16i8(wa[0], (int) ap[1 + lk], z, 0, 0, 0), 0, 0, 0);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) facc[j][q] = fmaf((float) sum[q], base[q] * ax, facc[j][q]);
+            }
+        }
+        if (st + 1 < ns) Q20M_STORE(b ^ 1);   // (the other buffers were last read by stage st - 1, before the barrier)
+        __syncthreads();
+    }
+#undef Q20M_LOAD
+#undef Q20M_STORE
+    // to the dp4a layout (thread rows tx + 16 i, entries ty + 16 j) through shared memory, then i8_kernel's epilogue
+    float* const ex = (float*) s_a;   // [64 rows][BM entries] (fits the two activation buffers)
+#pragma unroll
+    for (int j = 0; j < TM; ++j)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) ex[(16 * wv + 4 * lk + q) * BM + 16 * j + lr] = facc[j][q];
+    __syncthreads();
+    float acc[TM][4];
+#pragma unroll
+    for (int j = 0; j < TM; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[j][i] = ex[(tx + 16 * i) * BM + ty + 16 * j];
+    if constexpr (GU) {
+        const int nb = (int) (L.n_ff / 32);
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            if (16 * j >= nv) break;   // uniform
+            const int e = e_lo + ty + 16 * j;
+            const float g0 = acc[j][0], g1 = acc[j][1];
+            const float h0 = (g0 / (1.0f + __expf(-g0))) * acc[j][2];
+            const float h1 = (g1 / (1.0f + __expf(-g1))) * acc[j][3];
+            float amax = fmaxf(fabsf(h0), fabsf(h1));
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (e < e_hi) {
+                const float d_inv = 127.0f / amax;
+                block_q8_1* hb = hq + (size_t) e * nb + blockIdx.y;
+                hb->qs[tx] = i8_code(h0, d_inv, amax);
+                hb->qs[tx + 16] = i8_code(h1, d_inv, amax);
+                if (tx == 0) i8_put_scale(hb, amax, d_inv);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            const int e = e_lo + ty + 16 * j;
+            if (e < e_hi) {
+                float* o = out + (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 64 + tx;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[16 * i] = acc[j][i];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+constexpr size_t q20m_smem(int tm) { return (size_t) (2 * 16 * tm * Q20M_LDA + 2 * 64 * Q20M_LDW + 16 * tm) * 4; }
+
+// ---------------------------------------------------------------- MI100 (gfx908), opt-in STRATA_Q20H=1: the Q2_0 tile kernel on FP16 MFMA (not bit-identical)
+// q20m spends ~16 VALU instructions per int8 MFMA, most of them scaling each 32-value sub-block's integer sum (the q8_1 scale changes every 32 values),
+// so the matrix core waits on the VALU.  Here the weights become exact FP16 values ((code - 1) * d, the block scale folded in) and the activations FP16
+// (q * d of the q8_1 block, rounded once), and v_mfma_f32_16x16x16f16 accumulates the whole K in FP32 with no per-block scaling.  Within one MFMA the
+// K order is a fixed permutation (both operands use it): lane group lk of a 64-value block holds values 16 lk .. 16 lk + 15, MFMA m of the block
+// takes the pairs (2m', 2m' + 8) .. of that group (see the B layout below).  The output differs from q20m by the FP16 rounding of the activations
+// (relative 2^-11 per value) and the summation order.
+// Block: 128 weight rows (4 waves x 2 row tiles of 16) x 16 TM entries.  Gate/up: tile 0 = gate features 64 y + 16 w .., tile 1 = the up rows of the
+// same features (SiLU(g) * u in registers).  Down: rows 128 y + 32 w + 16 t ...
+#ifndef Q20H_WPE
+#define Q20H_WPE 2
+#endif
+typedef _Float16 q20h_h2 __attribute__((ext_vector_type(2)));
+typedef _Float16 q20h_h4 __attribute__((ext_vector_type(4)));
+typedef float q20h_f4 __attribute__((ext_vector_type(4)));
+constexpr int Q20H_LDW = 9;     // words per weight row and stage (two Q2_0 blocks as they are)
+constexpr int Q20H_EB = 264;    // bytes per entry and stage of the FP16 activations (256 + 8: the 8-byte reads of 16 entries spread over the banks)
+constexpr size_t q20h_smem(int tm) { return (size_t) (2 * 16 * tm * Q20H_EB + 2 * 128 * Q20H_LDW * 4 + 16 * tm * 4); }
+// one pair of FP16 weights from the two codes at bit p of each half of w: (h * 2^-p - (2^(10-p) + 1)) = code - 1 exactly, then * d (exact)
+template <int P>
+__device__ __forceinline__ uint32_t q20h_pair(uint32_t w, q20h_h2 d) {
+    const uint32_t h = (w & (0x00030003u << P)) | 0x64006400u;
+    constexpr _Float16 c1 = (_Float16) (1.0f / (float) (1 << P)), c2 = (_Float16) (-(float) ((1 << (10 - P)) + 1));
+    const q20h_h2 v = __builtin_elementwise_fma(__builtin_bit_cast(q20h_h2, h), q20h_h2{c1, c1}, q20h_h2{c2, c2});
+    return __builtin_bit_cast(uint32_t, v * d);
+}
+// the block barrier of the stage loop: waits for this wave's LDS operations only.  (__syncthreads() also waits for every global load in flight - vmcnt(0) -
+// so the next stages' prefetch never overlapped the dot loop.)  The global loads land in registers that only this thread reads.
+// the stage loop's global loads are raw buffer loads: the compiler sank plain loads of the next stages to the iteration that stores them (they are
+// invariant), so every store waited for loads issued just before it and the prefetch hid nothing; a buffer load stays on its side of the barrier
+// (an asm statement that clobbers memory).  Its 32-bit offsets also need no 64-bit address arithmetic.
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t q20h_rsrc(const void* p) {
+    return __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(p), (short) 0, (int) 0x7FFFFFFF, 0x00027000);
+}
+__device__ __forceinline__ uint32_t q20h_ld(__amdgpu_buffer_rsrc_t r, uint32_t voff, uint32_t soff) {
+    return (uint32_t) __builtin_amdgcn_raw_buffer_load_b32(r, (int) voff, (int) soff, 0);
+}
+__device__ __forceinline__ void q20h_barrier() {
+    __builtin_amdgcn_sched_barrier(0);   // (nothing moves across it: the loads before it stay before it)
+    __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}
+template <bool GU, int TM>
+__global__ void __launch_bounds__(I8_NT) __attribute__((amdgpu_waves_per_eu(Q20H_WPE, Q20H_WPE)))
+q20h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
+            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
+#if defined(STRATA_I8_MFMA_DEV)
+    constexpr int BM = 16 * TM, SZ_B = BM * Q20H_EB, SZ_W = 128 * Q20H_LDW;
+    constexpr int NW = (128 * 9 + I8_NT - 1) / I8_NT;   // weight words a thread moves per stage (5)
+    extern __shared__ uint4 i8_dyn[];
+    uint8_t* const s_b = (uint8_t*) i8_dyn;                                  // 2 x SZ_B bytes
+    uint32_t* const s_w = (uint32_t*) (s_b + 2 * SZ_B);                      // 2 x SZ_W words
+    int* const s_srcv = (int*) (s_w + 2 * SZ_W);
+    const int ng = *n_groups;
+    const int ti = blockIdx.x;
+    if (ti >= tile_off[ng]) return;
+    int lo = 0, hi = ng - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (tile_off[mid] <= ti) lo = mid; else hi = mid - 1;
+    }
+    const int g = lo;
+    const int e_lo = grp_start[g] + (ti - tile_off[g]) * BM;
+    const int e_hi = min(grp_start[g + 1], e_lo + BM);
+    const int nv = e_hi - e_lo;
+    I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
+    const int tid = threadIdx.x;
+    const int K = GU ? (int) L.n_embd : (int) L.n_ff;
+    const int ns = K / I8_KS;
+    const size_t wrb = GU ? L.gu_row : L.d_row;
+    if (tid < BM) s_srcv[tid] = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : 0;
+    __syncthreads();
+    uint32_t wgo[NW];
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        const int w = tid + I8_NT * i, row = min(w / 9, 127), wd = w % 9;
+        size_t ro;
+        if constexpr (GU) ro = (row >= 64 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 64 + (row & 63)) * wrb;
+        else ro = L.down_off + (size_t) (blockIdx.y * 128 + row) * wrb;
+        wgo[i] = (uint32_t) ro + 4u * (uint32_t) wd;
+    }
+    // activation units: (entry e, 64-value block bb of the stage, lane group lk, half hh): the scale and the code words 4 (lk & 1) + hh and + 2 of the
+    // q8_1 block 2 bb + lk / 2 -> 8 FP16 values written as the pairs (k, k + 8), k = 16 lk + 4 hh .. + 3, at byte e * EB + 128 bb + 32 lk + 16 hh
+    const size_t arow = (size_t) ((K / 32) * 36);
+    uint32_t ago[TM], aso[TM];
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int u = tid + I8_NT * i, e = u >> 4, r = u & 15, bb = r >> 3, lk = (r >> 1) & 3, hh = r & 1;
+        const uint32_t qb = (uint32_t) (2 * bb + (lk >> 1)) * 36u;
+        ago[i] = (uint32_t) ((size_t) s_srcv[e] * arow) + qb;
+        aso[i] = (uint32_t) (e * Q20H_EB + 128 * bb + 32 * lk + 16 * hh) | ((uint32_t) (4 + 4 * (4 * (lk & 1) + hh)) << 16);
+    }
+    const __amdgpu_buffer_rsrc_t wrs = q20h_rsrc((const void*) blob), ars = q20h_rsrc((const void*) A);
+    uint32_t rw[2][NW], ra[2][TM][3];
+    auto load = [&](uint32_t (&rw_)[NW], uint32_t (&ra_)[TM][3], int st_) {
+#pragma unroll
+        for (int i_ = 0; i_ < NW; ++i_) rw_[i_] = q20h_ld(wrs, wgo[i_], 36u * (uint32_t) st_);   // (unconditional: wgo is clamped to row 127, so every
+                                                                                                    // path issues the same loads and the waits stay exact)
+#pragma unroll
+        for (int i_ = 0; i_ < TM; ++i_) {
+            const uint32_t so_ = 144u * (uint32_t) st_, c_ = aso[i_] >> 16;
+            ra_[i_][0] = q20h_ld(ars, ago[i_], so_); ra_[i_][1] = q20h_ld(ars, ago[i_] + c_, so_); ra_[i_][2] = q20h_ld(ars, ago[i_] + c_ + 8, so_);
+        }
+    };
+    auto store = [&](uint32_t (&rw_)[NW], uint32_t (&ra_)[TM][3], int b_) {
+#pragma unroll
+        for (int i_ = 0; i_ < NW; ++i_) {
+            const int w_ = tid + I8_NT * i_;
+            if (w_ < 128 * 9) s_w[b_ * SZ_W + (w_ / 9) * Q20H_LDW + w_ % 9] = rw_[i_];
+        }
+#pragma unroll
+        for (int i_ = 0; i_ < TM; ++i_) {
+            const float d_ = __uint_as_float(ra_[i_][0]), m_ = -128.0f * d_;
+            const uint32_t a_ = ra_[i_][1] ^ 0x80808080u, b2_ = ra_[i_][2] ^ 0x80808080u;
+            uint32_t pr_[4];
+#pragma unroll
+            for (int k_ = 0; k_ < 4; ++k_) {
+                // (round toward zero: a value beyond the FP16 range saturates to +-65504 instead of becoming inf)
+                pr_[k_] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(fmaf((float) ((a_ >> (8 * k_)) & 0xFFu), d_, m_),
+                                                                                   fmaf((float) ((b2_ >> (8 * k_)) & 0xFFu), d_, m_)));
+            }
+            uint2* q_ = (uint2*) (s_b + b_ * SZ_B + (aso[i_] & 0xFFFFu));
+            q_[0] = make_uint2(pr_[0], pr_[1]);
+            q_[1] = make_uint2(pr_[2], pr_[3]);
+        }
+    };
+    const int wv = tid >> 6, ln = tid & 63, lr = ln & 15, lk = ln >> 4;
+    q20h_f4 acc[2][TM];
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int j = 0; j < TM; ++j) acc[t][j] = q20h_f4{0.f, 0.f, 0.f, 0.f};
+    auto compute = [&](int b) {
+        const uint8_t* const Bb = s_b + b * SZ_B + lk * 32;
+#pragma unroll
+        for (int bb = 0; bb < 2; ++bb) {
+            uint32_t ad[2][8];
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int lrow = GU ? 64 * t + 16 * wv + lr : 32 * wv + 16 * t + lr;
+                const uint32_t* const Wr = s_w + b * SZ_W + lrow * Q20H_LDW;
+                uint32_t W, db;
+                if (bb == 0) { W = __builtin_amdgcn_alignbit(Wr[lk + 1], Wr[lk], 16); db = Wr[0] & 0xFFFFu; }
+                else { W = Wr[5 + lk]; db = Wr[4] >> 16; }
+                const q20h_h2 d = __builtin_bit_cast(q20h_h2, db | (db << 16));
+                const uint32_t W8 = W >> 8;
+                ad[t][0] = q20h_pair<0>(W, d);
+                ad[t][1] = q20h_pair<2>(W, d);
+                ad[t][2] = q20h_pair<4>(W, d);
+                ad[t][3] = q20h_pair<6>(W, d);
+                ad[t][4] = q20h_pair<8>(W, d);
+                ad[t][5] = q20h_pair<2>(W8, d);
+                ad[t][6] = q20h_pair<4>(W8, d);
+                ad[t][7] = q20h_pair<6>(W8, d);
+            }
+#pragma unroll
+            for (int j = 0; j < TM; ++j) {
+                if (16 * j >= nv) break;   // uniform
+                const uint8_t* const Be = Bb + (16 * j + lr) * Q20H_EB + 128 * bb;
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const uint2 bv = *(const uint2*) (Be + 8 * m);
+                    const q20h_h4 B4 = __builtin_bit_cast(q20h_h4, bv);
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        const q20h_h4 A4 = __builtin_bit_cast(q20h_h4, make_uint2(ad[t][2 * m], ad[t][2 * m + 1]));
+                        acc[t][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(A4, B4, acc[t][j], 0, 0, 0);
+                    }
+                }
+            }
+        }
+    };
+    // stage s is loaded into register set s & 1 two iterations ahead, stored to buffer s & 1 one iteration ahead
+    load(rw[0], ra[0], 0);
+    store(rw[0], ra[0], 0);
+    load(rw[1], ra[1], min(1, ns - 1));
+    load(rw[0], ra[0], min(2, ns - 1));
+    q20h_barrier();
+#define Q20H_ITER(S, P)                                                                     \
+    do {                                                                                    \
+        compute(P);                                                                         \
+        if ((S) + 1 < ns) store(rw[1 - (P)], ra[1 - (P)], 1 - (P));                         \
+        load(rw[1 - (P)], ra[1 - (P)], min((S) + 3, ns - 1));                               \
+        q20h_barrier();                                                                     \
+    } while (0)
+    int st = 0;
+    for (; st + 1 < ns; st += 2) {
+        Q20H_ITER(st, 0);
+        Q20H_ITER(st + 1, 1);
+    }
+    if (st < ns) Q20H_ITER(st, 0);
+#undef Q20H_ITER
+    // lane (lr, lk) holds rows 4 lk + q of each tile for entry 16 j + lr
+    if constexpr (GU) {
+        float* const hs = (float*) s_b;   // [BM][68]: SiLU(gate) * up of the block's 64 features
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            float4 h;
+            float* hp = (float*) &h;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float g0 = acc[0][j][q];
+                hp[q] = (g0 / (1.0f + __expf(-g0))) * acc[1][j][q];
+            }
+            *(float4*) (hs + (16 * j + lr) * 68 + 16 * wv + 4 * lk) = h;
+        }
+        __syncthreads();
+        const int nb = (int) (L.n_ff / 32), l32 = tid & 31;
+#pragma unroll
+        for (int p = 0; p < TM * 4; ++p) {
+            const int unit = 8 * p + (tid >> 5), e = unit >> 1, hb = unit & 1;
+            const float v = hs[e * 68 + 32 * hb + l32];
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if (e < nv) {
+                const float d_inv = 127.0f / amax;
+                block_q8_1* hb_ = hq + (size_t) (e_lo + e) * nb + 2 * blockIdx.y + hb;
+                hb_->qs[l32] = i8_code(v, d_inv, amax);
+                if (l32 == 0) i8_put_scale(hb_, amax, d_inv);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            const int e = 16 * j + lr;
+            if (e < nv) {
+                float* o = out + (size_t) ent_idx[e_lo + e] * L.n_embd + (size_t) blockIdx.y * 128 + 32 * wv + 4 * lk;
+#pragma unroll
+                for (int t = 0; t < 2; ++t) *(float4*) (o + 16 * t) = make_float4(acc[t][j][0], acc[t][j][1], acc[t][j][2], acc[t][j][3]);
+            }
+        }
+    }
+#else
+    __trap();
+#endif
 }
 
 // ---------------------------------------------------------------- variant B (tile code 8): 128 weight rows x 128 entries, 4 rows x 16 entries per thread
@@ -1098,6 +1597,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 }
 
 #if !defined(__HIPCC__)
+#include <type_traits>
 #include "i8h_volta.cuh"   // TUNE-0216: the Volta tensor-core form (tile code 5)
 #endif
 
@@ -1129,6 +1629,24 @@ void i8_note_launch(bool gu, int tile, size_t bytes) {
     else { g_i8_last.down_bytes = bytes; g_i8_last.down_err = e; }
 }
 
+#if defined(__HIPCC__)
+// STRATA_I8_MFMA: 0 off, 1 on (a card without MFMA would fault), default: on for gfx908 / gfx90a / gfx942 in a build that compiled for them
+bool i8_mfma_on() {
+    static int per_dev[64];   // 0 unknown, 1 off, 2 on
+    static const int env = [] { const char* e = std::getenv("STRATA_I8_MFMA"); return e != nullptr && e[0] != '\0' ? (e[0] == '0' ? 0 : 1) : -1; }();
+    if (env >= 0) return env == 1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (std::strncmp(p.gcnArchName, "gfx908", 6) == 0 || std::strncmp(p.gcnArchName, "gfx90a", 6) == 0 || std::strncmp(p.gcnArchName, "gfx942", 6) == 0);
+        (void) cudaGetLastError();
+        per_dev[dev] = ok ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+#endif
 template <int T, bool GU, int TM, bool GG>
 void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8Smem<T, TM, GG>::bytes;
@@ -1139,6 +1657,54 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     }
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
+#if defined(__HIPCC__)
+    if constexpr (T == 42 && !GG) {   // MI100, Q2_0, opt-in STRATA_Q20H=1: the FP16 MFMA tile (not bit-identical; q20h_kernel)
+        static const bool q20h = [] { const char* e = std::getenv("STRATA_Q20H"); return e != nullptr && e[0] == '1'; }();
+        // (only where both projections are Q2_0: the FP16 activations saturate at +-65504, which the Q2_0 pack's activations stay far below;
+        // native_i8_parity's other gate/up formats on random weights reach it)
+        if (q20h && i8_mfma_on() && a.L.gu_type == 42 && a.L.d_type == 42 && a.L.n_ff % 64 == 0 && a.L.n_embd % 128 == 0) {
+            const dim3 gh((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 64 : a.L.n_embd / 128));
+            if constexpr (GU)
+                q20h_kernel<true, TM><<<gh, I8_NT, q20h_smem(TM), s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
+            else
+                q20h_kernel<false, TM><<<gh, I8_NT, q20h_smem(TM), s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L);
+            i8_note_launch(GU, TM, q20h_smem(TM));
+            return;
+        }
+    }
+    if constexpr (T == 42 && !GG) {   // MI100, Q2_0: the register-fed MFMA tile (STRATA_I8_Q20M=0: the i8_kernel MFMA form below)
+        static const bool q20m = [] { const char* e = std::getenv("STRATA_I8_Q20M"); return e == nullptr || e[0] != '0'; }();
+        if (q20m && i8_mfma_on()) {
+            if constexpr (GU)
+                q20m_kernel<true, TM><<<grid, I8_NT, q20m_smem(TM), s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
+            else
+                q20m_kernel<false, TM><<<grid, I8_NT, q20m_smem(TM), s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L);
+            i8_note_launch(GU, TM, q20m_smem(TM));
+            return;
+        }
+    }
+    if (i8_mfma_on()) {   // MI100: the MFMA dot (bit-identical to the dp4a tile kernels; 8-entry slices are not used)
+        // STRATA_I8_SB=1 (MI100): one stage buffer instead of two, and a big-grid format's grid read from global memory, so two blocks share a
+        // 64 KB CU (the two-buffer tile keeps 51-59 KB: one block, one wave a SIMD).  Same sums in the same order: bit-identical.
+        static const bool sb = [] { const char* e = std::getenv("STRATA_I8_SB"); return e != nullptr && e[0] == '1'; }();
+        if (sb) {
+            constexpr bool GS = GG || i8_gg_type(T);
+            constexpr size_t smem1 = I8Smem<T, TM, GS, 1>::bytes;
+            if constexpr (GU)
+                i8_kernel<T, true, TM, false, GS, true, 1><<<grid, I8_NT, smem1, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+            else
+                i8_kernel<T, false, TM, false, GS, true, 1><<<grid, I8_NT, smem1, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+            i8_note_launch(GU, TM, smem1);
+            return;
+        }
+        if constexpr (GU)
+            i8_kernel<T, true, TM, false, GG, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+        else
+            i8_kernel<T, false, TM, false, GG, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+        i8_note_launch(GU, TM, smem);
+        return;
+    }
+#endif
     if (a.n8) {   // 8-entry slices (i8_n8_takes)
         if constexpr (GU)
             i8_kernel<T, true, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);

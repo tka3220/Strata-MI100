@@ -1,0 +1,184 @@
+{
+ "warmup": {
+  "prompt_n": 4581,
+  "cached": 0,
+  "prompt_s": 1948.5,
+  "gen_n": 64,
+  "gen_s": 80.6,
+  "draft_n": 54,
+  "draft_ok": 42,
+  "ttft_s": 2.43,
+  "wall_s": 3.21,
+  "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+ },
+ "cases": {
+  "4096": {
+   "runs": [
+    {
+     "prompt_n": 3867,
+     "cached": 0,
+     "prompt_s": 1847.0,
+     "gen_n": 256,
+     "gen_s": 110.4,
+     "draft_n": 214,
+     "draft_ok": 180,
+     "ttft_s": 2.125,
+     "wall_s": 4.43,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+    },
+    {
+     "prompt_n": 3883,
+     "cached": 0,
+     "prompt_s": 1853.7,
+     "gen_n": 256,
+     "gen_s": 114.1,
+     "draft_n": 205,
+     "draft_ok": 179,
+     "ttft_s": 2.126,
+     "wall_s": 4.35,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::fmt;\n\n#[derive(Debug, Clone, Par"
+    },
+    {
+     "prompt_n": 3956,
+     "cached": 0,
+     "prompt_s": 1838.5,
+     "gen_n": 256,
+     "gen_s": 106.5,
+     "draft_n": 221,
+     "draft_ok": 173,
+     "ttft_s": 2.183,
+     "wall_s": 4.57,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+    }
+   ],
+   "prompt_s": [
+    1847.0,
+    1838.5,
+    1853.7
+   ],
+   "gen_s": [
+    110.4,
+    106.5,
+    114.1
+   ],
+   "ttft_s": [
+    2.1,
+    2.1,
+    2.2
+   ],
+   "draft": "532/640"
+  },
+  "32768": {
+   "runs": [
+    {
+     "prompt_n": 31162,
+     "cached": 0,
+     "prompt_s": 2252.5,
+     "gen_n": 256,
+     "gen_s": 118.1,
+     "draft_n": 204,
+     "draft_ok": 184,
+     "ttft_s": 13.891,
+     "wall_s": 16.04,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+    },
+    {
+     "prompt_n": 30683,
+     "cached": 0,
+     "prompt_s": 2239.9,
+     "gen_n": 256,
+     "gen_s": 112.5,
+     "draft_n": 215,
+     "draft_ok": 179,
+     "ttft_s": 13.757,
+     "wall_s": 16.02,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+    },
+    {
+     "prompt_n": 30690,
+     "cached": 0,
+     "prompt_s": 2214.3,
+     "gen_n": 256,
+     "gen_s": 97.6,
+     "draft_n": 231,
+     "draft_ok": 173,
+     "ttft_s": 13.916,
+     "wall_s": 16.52,
+     "text": "```rust\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\nuse std::c"
+    }
+   ],
+   "prompt_s": [
+    2239.9,
+    2214.3,
+    2252.5
+   ],
+   "gen_s": [
+    112.5,
+    97.6,
+    118.1
+   ],
+   "ttft_s": [
+    13.9,
+    13.8,
+    13.9
+   ],
+   "draft": "536/650"
+  },
+  "gen": {
+   "runs": [
+    {
+     "prompt_n": 56,
+     "cached": 0,
+     "prompt_s": 81.8,
+     "gen_n": 1024,
+     "gen_s": 113.3,
+     "draft_n": 882,
+     "draft_ok": 691,
+     "ttft_s": 0.713,
+     "wall_s": 9.74,
+     "text": "```rust\n//! CSV record parser with error collection and hash-keyed cache.\n//!\n//"
+    },
+    {
+     "prompt_n": 55,
+     "cached": 0,
+     "prompt_s": 140.7,
+     "gen_n": 1024,
+     "gen_s": 116.2,
+     "draft_n": 868,
+     "draft_ok": 683,
+     "ttft_s": 0.422,
+     "wall_s": 9.22,
+     "text": "```rust\n//! CSV record parser with error collection and hash-keyed cache.\n//!\n//"
+    },
+    {
+     "prompt_n": 56,
+     "cached": 0,
+     "prompt_s": 120.1,
+     "gen_n": 1024,
+     "gen_s": 121.1,
+     "draft_n": 862,
+     "draft_ok": 703,
+     "ttft_s": 0.497,
+     "wall_s": 8.94,
+     "text": "```rust\n//! CSV Record Parser with Error Collection and Hash-Keyed Cache\n//!\n//!"
+    }
+   ],
+   "prompt_s": [
+    120.1,
+    81.8,
+    140.7
+   ],
+   "gen_s": [
+    116.2,
+    113.3,
+    121.1
+   ],
+   "ttft_s": [
+    0.5,
+    0.4,
+    0.7
+   ],
+   "draft": "2077/2612"
+  }
+ }
+}

@@ -149,4 +149,9 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
 /// STRATA_PREFILL_MMQ is defined on strata_prefill only); the gfx12 K-quant line names them only then.
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated = false, int batch_slots = 0, bool mmq_built = true);
 
+/// gfx908 (Instinct MI100, the gfx906 / gfx908 compat build): the exact switches measured faster there, as {name, value}; empty for
+/// another card or with STRATA_GFX908_DEFAULTS=0.  apply_gfx908_defaults sets the ones the user has not set and prints one line.
+std::vector<std::pair<std::string, std::string>> gfx908_default_env(const char* gcn_arch);
+std::vector<std::string> apply_gfx908_defaults(const char* gcn_arch);
+
 }  // namespace strata::core

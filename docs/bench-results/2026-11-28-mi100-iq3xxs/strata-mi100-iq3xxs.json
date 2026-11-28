@@ -1,0 +1,14 @@
+{
+  "exe": "~/mi100-work/serve/engine-iq3xxs.sh",
+  "args": ["--pack", "~/mi100-work/npack-iq3xxs",
+           "--native", "/mnt/ssd-raid0/models/qwen38-flash-next-iq3_xxs/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+           "--ple-gguf", "/mnt/ssd-raid0/models/qwen38-flash-next-iq3_xxs/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+           "--expert-profile", "~/Strata-mi100/terminal/data/expert-profile.bin",
+           "--shared-expert-arena", "/dev/shm/mi100-arena-iq3xxs",
+           "--expert-cache", "auto", "--prefill", "16384", "--spec", "4", "--spec-min-p", "0.5",
+           "--mtp", "~/mi100-work/mtp", "--max-context", "262144", "--kv", "int8", "--kv-grow"],
+  "cwd": "~/mi100-work",
+  "tokenizer": "~/mi100-work/npack-iq3xxs/tokenizer",
+  "model_name": "qwen3.8-flash-next-iq3_xxs-mi100",
+  "log": "~/mi100-work/serve/engine-iq3xxs.log"
+}

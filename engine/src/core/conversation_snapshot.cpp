@@ -359,7 +359,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+        // STRATA_PARK_NOFILL=1: the copy below writes every byte from `keep` on, and every byte resize adds is past `keep`
+        // (keep <= the old size), so the zero fill is only written over; a failed copy discards the image
+        static const bool nofill = [] { const char* v = std::getenv("STRATA_PARK_NOFILL"); return v != nullptr && v[0] == '1'; }();
+        if (staged || nofill) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
