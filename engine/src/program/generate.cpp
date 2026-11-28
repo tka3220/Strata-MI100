@@ -1,3 +1,7 @@
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -3578,6 +3582,16 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_HIP) && defined(__linux__)
+    {   // the gfx906 / gfx908 compat build: a "local allocation" task policy (numactl --localalloc) before any thread starts.  The
+        // pages land where they would by default, but without MPOL_F_MOF the kernel's NUMA balancing skips this process: its PTE
+        // scans invalidated the GPU driver's userptr ranges and the KFD stopped the engine's queues for 50-740 ms at a time
+        // (MI100, kernel.numa_balancing=1, evicted_ms +1530 ms over three 32K requests; +0 with this policy; same output).
+        // STRATA_LOCAL_MEMPOLICY=0 leaves the default policy.
+        const char* lp = std::getenv("STRATA_LOCAL_MEMPOLICY");
+        if (lp == nullptr || lp[0] != '0') (void) syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED, no nodes: local */, nullptr, 0UL);
+    }
+#endif
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the

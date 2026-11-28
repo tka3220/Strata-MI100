@@ -416,6 +416,23 @@ std::vector<std::pair<std::string, std::string>> gfx908_default_env(const char* 
         {"STRATA_ATTN_LANECELL", "1"},   // the prompt / verify attention scores one cell per thread: attn_chunk 167 -> 120 ms, prompt 1,023 -> 1,105 tok/s (3 runs each)
         {"STRATA_GDN_HEAD", "1"},        // the GDN recurrence four lanes a column: 99 -> 85 ms of the prompt (kernel trace)
         {"STRATA_GR_DOWN_TG", "1"},      // the HC down read one token a block row (41 -> 41 x T blocks): decode 40.2 -> 38.7 ms a round (2 runs each)
+        // The MI100 serve set of 2026-11-27/28 (docs/bench-results/2026-11-28-mi100-iq3xxs, IQ3_XXS, one card, 290 W): strata-bench
+        // prompt 1096/1886/2220, decode 96.9/97.8/91.8 at 1k/4k/32k.  Exact unless marked; the output-changing ones were
+        // KL-checked against the exact path (mean 3.6e-4 to 4.3e-4, first-token KL at 32K 0.0012-0.0016).
+        {"STRATA_MMVX", "1"}, {"STRATA_FUSE_WAIT", "1"}, {"STRATA_GR_X", "1"}, {"STRATA_EXP_FALLBACK", "0"},
+        {"STRATA_EXP_LDS_DOWN20", "0"}, {"STRATA_DEQUANT_WIDE", "1"},
+        {"STRATA_MMVX_FMT", "15"}, {"STRATA_LDS_NTMAX", "2"},                 // Q6_K MMVX (output-changing), exact
+        {"STRATA_MMVX_RETUNE", "1"}, {"STRATA_IQ3S_X", "1"},                  // output-changing
+        {"STRATA_GR_X2", "1"}, {"STRATA_GX2_HEAP", "1"}, {"STRATA_MMVX_Q6R", "1"},   // output-changing, T4 window 32.85 -> 32.54 ms
+        {"STRATA_NO_PCIE_PASS", "1"},                                          // decode 85.3 -> 91.5 tok/s (output-changing)
+        {"STRATA_DOWN_L10", "1"}, {"STRATA_DOWN_L20", "1"},                    // T4 window 31.97 -> 30.61 ms
+        {"STRATA_DRAFT_PICK", "1"}, {"STRATA_VERIFY_PICK", "1"},               // exact
+        {"STRATA_I8_TILE8", "0"}, {"STRATA_GDN_PP", "1"}, {"STRATA_I8_SB", "1"}, {"STRATA_ATTN_MFMA", "1"},   // prompt
+        {"STRATA_PREFILL_STREAM_MIN", "65536"}, {"STRATA_PF_PREFETCH", "448"}, // exact, 4K prompt +16%
+        {"STRATA_ATTN_MERGE_V2", "1"}, {"STRATA_SELECT_SIMT", "1"},
+        {"STRATA_PARK_ASYNC", "1"}, {"STRATA_PARK_NOFILL", "1"}, {"STRATA_ADAPT_PROMPT_W", "300"},
+        {"STRATA_TOPK_WIDE_SCAN", "1"}, {"STRATA_TOPK_REG_MIN_BLOCKS", "0"}, {"STRATA_GDN_AB_LDS", "1"},
+        {"STRATA_ROUTE_FAST", "1"},                                            // exact, router 13.0 -> 10.6 us
     };
 }
 
@@ -427,7 +444,7 @@ std::vector<std::string> apply_gfx908_defaults(const char* gcn_arch) {
         set.push_back(kv.first);
     }
     if (!set.empty()) {
-        std::fprintf(stderr, "strata: gfx908 (MI100): %zu exact speed switches on by default (STRATA_GFX908_DEFAULTS=0 turns them off; a switch you set is kept): ", set.size());
+        std::fprintf(stderr, "strata: gfx908 (MI100): %zu speed switches on by default (STRATA_GFX908_DEFAULTS=0 turns them off; a switch you set is kept): ", set.size());
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

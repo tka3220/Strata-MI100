@@ -324,6 +324,18 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
            "turns it on anyway")
     elif a.kv_streaming == "on":
         warn("--kv-streaming on: a context under 64K is not streamed (the attention's window holds all of it): off")
+    if hip and not multi and gfx_arch_is(gpu.get("arch"), "gfx908"):
+        # Instinct MI100 (fork): the 16,384-token prompt chunk and a KV cache in VRAM that grows with the context (--kv-grow) in place of
+        # auto and KV streaming: standard-v1 prompt 4K 1840 -> 1909 tok/s, decode window 23.2 -> 22.4 ms (one MI100, IQ3_XXS, 2026-11-28,
+        # docs/bench-results/2026-11-28-mi100-iq3xxs).  The 32 GB card holds the KV cache beside its experts.
+        if "--prefill" in args:
+            args[args.index("--prefill") + 1] = "16384"
+        if "--kv-resident" in args:
+            i = args.index("--kv-resident")
+            del args[i:i + 2]
+        if "--kv-grow" not in args:
+            args += ["--kv-grow"]
+        ok("Instinct MI100: prompt chunk 16,384 and the KV cache in VRAM, grown as the context fills (--kv-grow): measured faster on this card")
     if budget is not None and not q4_split:   # UD-Q4_K_XL: the experts read from the GGUF in place, the most-used N
         args += ["--resident-budget-gib", f"{budget:g}"]   # GiB kept in RAM (#498: a layer split had no budget)
         if gpu.get("uma") and "--expert-cache" in args:

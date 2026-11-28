@@ -37,6 +37,7 @@ runs are not supported. Use the [package table](#ready-made-packages) to match y
 | RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
+| Instinct MI100 | gfx908 | Setup builds it (this fork, [MI100](#instinct-mi100-gfx908-this-fork)) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
 
 Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
@@ -618,6 +619,44 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 
 Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
 a single-card run. Other measurements are under [History](#history--older-measurements).
+
+## Instinct MI100 (gfx908, this fork)
+
+This fork (`tka3220/Strata-MI100`, branch `mi100-opt`) adds the Instinct MI100. Setup builds the engine for it and writes a
+config, the same way it does for a Radeon card:
+
+```sh
+git clone -b mi100-opt https://github.com/tka3220/Strata-MI100.git
+cd Strata-MI100
+./setup.sh --backend hip                 # later runs just start the model
+```
+
+What you need: Linux, the amdgpu driver, ROCm 7 in `/opt/rocm` with the HIP development files and rocBLAS / hipBLAS (setup
+can also install AMD's TheRock wheels for gfx90X, but only a system ROCm 7.2 was tested), a C++ compiler and git. On
+Rocky / RHEL 8 the system GCC 8 is too old for the engine: install a newer one (`sudo dnf install gcc-toolset-13`) and setup
+uses it.
+
+What setup does differently on an MI100:
+
+| | MI100 | Why |
+| --- | --- | --- |
+| Engine | The CUDA sources built as HIP through the wave64 compat layer (`-DSTRATA_HIP_GFX906=ON`, gfx908), in `terminal/build-hip-wave64` | the wave32 HIP backend refuses wave64 cards |
+| Speed switches | The engine turns on 36 switches by itself when it sees gfx908 (`src/core/arch_defaults.cpp`, `gfx908_default_env`). `STRATA_GFX908_DEFAULTS=0` turns them off; a switch you set yourself is kept. Some change the output slightly (KL mean 3.6e-4 to 4.3e-4 against the exact path). | measured faster on the MI100 |
+| NUMA | The engine starts with a "local allocation" memory policy (`STRATA_LOCAL_MEMPOLICY=0` turns it off) | with `kernel.numa_balancing=1` the GPU driver stopped the engine's queues for 50-740 ms at a time |
+| Drafting | Auto uses the MTP draft layer, not DFlash2 | DFlash2 was slower on the MI100 (decode 78 / 71 / 71 against 92 / 89 / 81 tok/s) |
+| Config | `--prefill 16384` and `--kv-grow` instead of `--prefill auto` and KV streaming | prompt 4K 1840 -> 1909 tok/s |
+| hipBLASLt table | none (the engine uses rocBLAS / hipBLAS) | |
+
+Pictures are on by default and the picture reader runs on the GPU (about 1 GB of VRAM). That leaves fewer experts in VRAM:
+a 4K prompt was about 5% slower (1753 tok/s with pictures on against 1840 with them off). `./setup.sh --setup --vision cpu` (or `none`)
+gives that back.
+
+> **Measured on:** one Instinct MI100 32 GB (power cap 290 W), Xeon Silver 4210, PCIe 3.0, Rocky Linux 8, ROCm 7.2,
+> Qwen3.8-Flash-Next IQ3_XXS. Full numbers and the comparison with the RTX 3090 and RTX 4090:
+> [bench-results/2026-11-28-mi100-iq3xxs](bench-results/2026-11-28-mi100-iq3xxs/README.md).
+
+Not done: two MI100s in one model (a layer split), MI200 / MI300 (gfx90a / gfx942), Windows, the ready-made packages
+(`strata launch` and the app download the upstream engine, which has no MI100 code).
 
 ## Tuning table
 

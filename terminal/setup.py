@@ -4083,6 +4083,7 @@ ROCM_INDEXES = {"gfx1100": "https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/",   
                 "gfx1031": "https://rocm.nightlies.amd.com/v2/gfx103X-all/",
                 "gfx1032": "https://rocm.nightlies.amd.com/v2/gfx103X-all/",   # RX 6600 / 6650 XT (same RDNA2 family)
                 "gfx1151": "https://rocm.nightlies.amd.com/v2/gfx1151/",       # Strix Halo (docs/STRIX_HALO.md)
+                "gfx908": "https://rocm.nightlies.amd.com/v2/gfx90X-dcgpu/",   # Instinct MI100 (a system ROCm is what was tested)
                 "gfx1150": "https://rocm.nightlies.amd.com/v2/gfx1150/",       # Strix Point: only with STRATA_EXPERIMENTAL_GFX1150=1
                 "gfx1103": "https://rocm.nightlies.amd.com/v2/gfx110X-all/"}   # Radeon 780M: only with STRATA_EXPERIMENTAL_GFX1103=1
 # The TheRock nightly indexes are pruned and move on, and each GPU family's index holds its own range (#1103: gfx103X-all
@@ -4107,7 +4108,7 @@ GFX1103_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1103") == "1"
 # build one with `STRATA_HIP_ARCHS=gfx1150 tools\hip\build_windows.bat` and start setup with `--prebuilt dist\`.
 # Unset: unchanged.
 GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150") == "1"
-AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151") \
+AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx908") \
             + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ())
 # The exact (bit-identical) speed switches the engine turns on by default on gfx1151 (src/core/arch_defaults.cpp), less
 # STRATA_HCD_EXACT: that one copies the gfx1151 hipBLASLt table's solutions 1176 / 1177, and the gfx1103 table
@@ -4130,6 +4131,10 @@ GFX1103_SWITCHES = {
 # same greedy answers with all 17 on and with all 17 off, decode +2% and prompts +3-6%.  The engine's arch defaults are not used
 # for gfx1150 (src/core/arch_defaults_test.cpp asserts gfx1150 stays empty), so this keeps the default path byte-identical.
 GFX1150_SWITCHES = dict(GFX1103_SWITCHES)
+# Wave64 cards (Instinct MI100): the wave32 HIP backend refuses them; setup builds the CUDA sources as HIP through the
+# compat layer instead (-DSTRATA_HIP_GFX906=ON, docs/AMD_HIP.md "Instinct MI100"), and the engine turns on the MI100 speed
+# switches by itself (src/core/arch_defaults.cpp gfx908_default_env).
+WAVE64_ARCHS = ("gfx908",)
 AMD_NAMES = {"gfx1100": "AMD Radeon RX 7900 series (gfx1100)",   # when sysfs has no product name
              "gfx1101": "AMD Radeon RX 7800 XT / 7700 XT (gfx1101)",
              "gfx1102": "AMD Radeon RX 7600 / 7600 XT (gfx1102)",
@@ -4139,6 +4144,7 @@ AMD_NAMES = {"gfx1100": "AMD Radeon RX 7900 series (gfx1100)",   # when sysfs ha
              "gfx1031": "AMD Radeon RX 6700 XT series (gfx1031)",
              "gfx1032": "AMD Radeon RX 6600 / 6600 XT / 6650 XT (gfx1032)",
              "gfx1151": "AMD Radeon 8060S / 8050S / 8040S (Ryzen AI Max, Strix Halo, gfx1151)",
+             "gfx908": "AMD Instinct MI100 (gfx908)",
              # integrated Radeons of other Ryzen families: named so they are not taken for Strix Halo (not supported)
              "gfx1150": "AMD Radeon 890M / 880M (Ryzen AI 300, Strix Point, gfx1150)",
              "gfx1152": "AMD Radeon 860M / 840M (Ryzen AI 300, Krackan Point, gfx1152)",
@@ -4147,7 +4153,7 @@ AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX
              "RX 9070 / 9070 XT / Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030) and RX 6700 XT "
              "(gfx1031, #524), and the RX 7600 / 7600 XT (gfx1102, one run reported, #942), and the RX 6600 / 6600 XT / 6650 XT "
              "(gfx1032), all unvalidated, and the Ryzen AI Max \"Strix Halo\" APU (Radeon 8060S / 8050S / 8040S, "
-             "gfx1151: experimental, docs/STRIX_HALO.md)")
+             "gfx1151: experimental, docs/STRIX_HALO.md), and the Instinct MI100 (gfx908, built from source: docs/AMD_HIP.md)")
 
 
 def rocm_index(arch):
@@ -5223,6 +5229,8 @@ def hipblaslt_table(arch, lib_dirs, ver=None, extra_dirs=()):
     engine folder's own tuning/ first (a ready-made engine carries its tables), then tools/hip of this checkout.
     STRATA_HIPBLASLT_TABLE=off: none (strata_control/hipblaslt_tuning.py)."""
     from strata_control import hipblaslt_tuning as HT
+    if arch in WAVE64_ARCHS:                             # the MI100's compat engine runs rocBLAS / hipBLAS, never hipBLASLt
+        return None
     if HT.switched_off():
         say(f"  hipBLASLt tuning table: off ({HT.SWITCH}=off); the prompt's dense matrix products use plain hipBLAS")
         return None
@@ -5237,6 +5245,38 @@ def hipblaslt_table(arch, lib_dirs, ver=None, extra_dirs=()):
        + (f" (have: {', '.join(have)})" if have else "")
        + ": the prompt's dense matrix products use plain hipBLAS (tools/hip/tune_hipblaslt makes a table: "
          "docs/AMD_HIP.md, Tuning table)")
+    return None
+
+
+def gcc_toolchain_for_cxx20(clang):
+    """The GCC that ROCm's clang should take its C++ library from when the one it picks by itself is older than GCC 11 (RHEL /
+    Rocky 8: /usr has GCC 8, whose libstdc++ has no std::string::ends_with; clang looks there, not at the g++ on PATH): the
+    g++ on PATH when it is 11 or newer, else the newest /opt/rh/gcc-toolset-N (N >= 11); None when clang's own is new enough."""
+    try:
+        text = subprocess.run([str(clang), "-v"], capture_output=True, text=True, timeout=60).stderr
+        m = re.search(r"Selected GCC installation: \S*?/(\d+)(?:\.[\d.]*)?\s*$", text, re.M)
+        if m is None or int(m.group(1)) >= 11:
+            return None
+        picked = int(m.group(1))
+    except Exception:                                    # noqa: BLE001 - cannot tell: leave clang's own choice
+        return None
+    gxx = shutil.which("g++")
+    if gxx:
+        try:
+            if int(out([gxx, "-dumpversion"]).strip().split(".")[0]) >= 11:
+                prefix = Path(gxx).resolve().parent.parent
+                ok(f"C++ library: GCC from {prefix} (the GCC {picked} that ROCm's clang finds is too old for the engine)")
+                return str(prefix)
+        except Exception:                                # noqa: BLE001
+            pass
+    sets = sorted((p for p in Path("/opt/rh").glob("gcc-toolset-*") if p.name.rsplit("-", 1)[-1].isdigit()
+                   and int(p.name.rsplit("-", 1)[-1]) >= 11 and (p / "root" / "usr" / "bin" / "g++").exists()),
+                  key=lambda p: int(p.name.rsplit("-", 1)[-1]))
+    if sets:
+        ok(f"C++ library: {sets[-1].name} (the GCC {picked} that ROCm's clang finds is too old for the engine)")
+        return str(sets[-1] / "root" / "usr")
+    warn(f"ROCm's clang finds GCC {picked}, older than 11, and no newer GCC was found: the engine may not compile "
+         "(Rocky / RHEL 8: sudo dnf install gcc-toolset-13)")
     return None
 
 
@@ -5277,18 +5317,34 @@ def build_engine_hip(gpu, llama, vision="none") -> Path:
         if meta.get("backend") == "hip" and (eng / EXE).exists() and has_archs
         else f"  Compiling the Strata engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
              "10-20 minutes, once) ...")
-    cmake_build(engine_src(), ROOT / "build-hip", "strata",
-                ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 "-DSTRATA_Q6K_EXPERTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
-                 "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
-                 f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}",
-                 *ggml_defs(llama), *isa_floor_defs(floor, ROOT / "build-hip", meta)], None, "")
-    if stale_binary(ROOT / "build-hip" / EXE):            # #2054: no stamp for a binary of another version
+    wave64 = [x for x in archs if x in WAVE64_ARCHS]
+    if wave64 and len(wave64) != len(archs):
+        fail(f"an Instinct MI100 ({', '.join(wave64)}) and a Radeon ({', '.join(x for x in archs if x not in WAVE64_ARCHS)}) "
+             "need two different engines", "use the cards of one kind (--gpu N for one card)")
+    bdir = ROOT / ("build-hip-wave64" if wave64 else "build-hip")
+    if wave64:                                           # the CUDA sources as HIP through the compat layer (docs/AMD_HIP.md)
+        tc = gcc_toolchain_for_cxx20(rocm_clang(root))
+        tcf = f"--gcc-toolchain={tc} " if tc else ""
+        defs = ["-DSTRATA_HIP_GFX906=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_Q6K_EXPERTS=ON",
+                "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                f"-DCMAKE_C_COMPILER={rocm_clang(root).parent / 'clang'}", f"-DCMAKE_CXX_COMPILER={rocm_clang(root)}",
+                f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                f"-DCMAKE_HIP_FLAGS={tcf}--rocm-path={root} --rocm-device-lib-path={bitcode}",
+                *([f"-DCMAKE_C_FLAGS={tcf.strip()}", f"-DCMAKE_CXX_FLAGS={tcf.strip()}",
+                   f"-DCMAKE_EXE_LINKER_FLAGS={tcf.strip()}", f"-DCMAKE_SHARED_LINKER_FLAGS={tcf.strip()}"] if tc else [])]
+    else:
+        defs = ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                "-DSTRATA_Q6K_EXPERTS=ON", "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={bitcode}"]
+    cmake_build(engine_src(), bdir, "strata", [*defs, *ggml_defs(llama), *isa_floor_defs(floor, bdir, meta)], None, "")
+    if stale_binary(bdir / EXE):            # #2054: no stamp for a binary of another version
         fail(f"the engine build finished without a new engine ({EXE} is version "
-             f"{binary_engine_version(ROOT / 'build-hip' / EXE)}, this source is {source_version()}): "
-             "the installed engine is left as it was", "delete the folder build-hip and run this again")
-    shutil.copy2(ROOT / "build-hip" / EXE, eng / EXE)
+             f"{binary_engine_version(bdir / EXE)}, this source is {source_version()}): "
+             "the installed engine is left as it was", f"delete the folder {bdir.name} and run this again")
+    shutil.copy2(bdir / EXE, eng / EXE)
     meta = {"source": "local-hip", "backend": "hip", "version": source_version(), "archs": archs, "vision": "none",
             "lib_dirs": dirs, "src": src, **({"isa_floor": floor} if floor else {})}
     if vision != "none":

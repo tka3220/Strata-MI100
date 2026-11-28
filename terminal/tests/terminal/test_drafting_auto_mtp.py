@@ -103,12 +103,20 @@ class Gfx1201(Base):
         self.assertEqual(en["df22"], drafting.LINE_AUTO_MTP)
 
     def test_it_is_one_entry_and_removing_it_puts_auto_back(self):
-        self.assertEqual(list(drafting.AUTO_MTP), [("hip", "gfx1201")])
+        self.assertEqual(list(drafting.AUTO_MTP), [("hip", "gfx1201"), ("hip", "gfx908")])   # gfx908: the MI100 fork (DFlash2 measured slower)
         self.assertIn("stall", drafting.AUTO_MTP[("hip", "gfx1201")])
         with mock.patch.dict(drafting.AUTO_MTP, clear=True):
             d, args = self.apply(IQ3S, R9700)
             self.assertEqual((d.drafter, flag(args, "--draft")), ("dflash2", "dflash2"))
             self.assertEqual(drafting.hardware_support("hip", ["gfx1201"], IQ3S).line, drafting.LINE_TESTED)
+
+
+class Gfx908(Base):
+    def test_auto_on_the_mi100_starts_the_mtp(self):
+        d, args = self.apply(IQ3S, ("hip", ["gfx908"], 32768))
+        self.assertEqual(d.drafter, "mtp")
+        self.assertIsNone(flag(args, "--draft"))
+        self.assertIn("MI100", drafting.AUTO_MTP[("hip", "gfx908")])
 
 
 class EverythingElseIsUnchanged(Base):

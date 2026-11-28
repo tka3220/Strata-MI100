@@ -1,3 +1,9 @@
+> **This is the Strata-MI100 fork.** It adds the AMD Instinct MI100 (gfx908) to the source setup:
+> `git clone https://github.com/tka3220/Strata-MI100.git && cd Strata-MI100 && ./setup.sh --backend hip`.
+> What it needs and what it changes: [docs/AMD_HIP.md, Instinct MI100](docs/AMD_HIP.md#instinct-mi100-gfx908-this-fork).
+> Speed against the RTX 3090 and RTX 4090: [docs/bench-results/2026-11-28-mi100-iq3xxs](docs/bench-results/2026-11-28-mi100-iq3xxs/README.md).
+> The installers and `strata launch` below download the upstream engine, which has no MI100 code.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

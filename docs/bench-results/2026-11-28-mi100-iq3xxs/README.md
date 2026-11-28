@@ -40,8 +40,9 @@ The RTX 3090 has no standard-v1 run.
 - Prompt: at 16k, expert GEMMs take 32 % of the time (int8 MFMA with per-32 float scaling, bound by vector ALU),
   attention 20 %, and refilling lent cache slots over PCIe 3.0 8 %.
 - The DFlash2 drafter was slower than the MTP on the MI100 (standard-v1 decode 78 / 71 / 71, 1.6-1.9 tokens a window).
-- `kernel.numa_balancing=1` made the GPU driver stop the engine's queues for 50-740 ms; `engine-iq3xxs.sh` starts the
-  engine under a local memory policy (`tools/localalloc`, outside this repository) that avoids it.
+- `kernel.numa_balancing=1` made the GPU driver stop the engine's queues for 50-740 ms; the engine now sets the
+  local memory policy that avoids it by itself on the MI100 (`engine-iq3xxs.sh` still shows the earlier `localalloc` wrapper).
 
-Not built or tested: the CUDA, SYCL and Metal backends. Every change is behind an opt-in variable, so the default path is
-meant to be unchanged; this was not checked byte for byte.
+Setup on an MI100: [docs/AMD_HIP.md](../../AMD_HIP.md#instinct-mi100-gfx908-this-fork). The MI100 switches are on by
+default only on gfx908 (the engine's arch defaults); other cards keep their defaults, but this was not checked byte for byte.
+Not built or tested: the CUDA, SYCL and Metal backends.

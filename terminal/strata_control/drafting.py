@@ -396,7 +396,10 @@ MODEL_PREFIX = "qwen3.8-flash-next-"
 #: Cards where Auto starts the MTP instead of DFlash2 (owner 11-06 ~10:30), keyed (engine family, first architecture); the value is why. ONE ENTRY, delete it to put Auto back.
 #: gfx1201 (RX 9070 / R9700 class): the open DFlash2 PROMPT STALL, 11 of 50 engines on 0.2.11 never got past the prompt, until PE-RDNA4's fix lands. Only Auto is affected: DFlash2 chosen
 #: by name (the Drafting step, the app's dropdown, `--drafting dflash2`, a saved "drafting": "dflash2") still starts DFlash2, and every other card and platform is unchanged.
-AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending"}
+#: gfx908 (Instinct MI100, fork): DFlash2 was slower than the MTP on standard-v1 (decode 78 / 71 / 71 against 92 / 89 / 81 tok/s, 1.6-1.9 tokens a window,
+#: one MI100, IQ3_XXS, 2026-11-28, docs/bench-results/2026-11-28-mi100-iq3xxs).
+AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending",
+            ("hip", "gfx908"): "DFlash2 was slower than the MTP on the Instinct MI100 (standard-v1 decode 78 / 71 / 71 against 92 / 89 / 81 tok/s)"}
 
 
 def set_of(model_name: str | None) -> str:
