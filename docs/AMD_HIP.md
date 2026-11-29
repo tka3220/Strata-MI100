@@ -641,11 +641,12 @@ What setup does differently on an MI100:
 | | MI100 | Why |
 | --- | --- | --- |
 | Engine | The CUDA sources built as HIP through the wave64 compat layer (`-DSTRATA_HIP_GFX906=ON`, gfx908), in `terminal/build-hip-wave64` | the wave32 HIP backend refuses wave64 cards |
-| Speed switches | The engine turns on 37 switches by itself when it sees gfx908 (`src/core/arch_defaults.cpp`, `gfx908_default_env`). `STRATA_GFX908_DEFAULTS=0` turns them off; a switch you set yourself is kept. Some change the output slightly (KL mean 3.6e-4 to 4.3e-4 against the exact path; the CPU prompt share 1.3e-3, top-1 169 of 170). | measured faster on the MI100 |
+| Speed switches | The engine turns on 38 switches by itself when it sees gfx908 (`src/core/arch_defaults.cpp`, `gfx908_default_env`). `STRATA_GFX908_DEFAULTS=0` turns them off; a switch you set yourself is kept. Some change the output slightly (KL mean 3.6e-4 to 4.3e-4 against the exact path; the CPU prompt share 1.3e-3, top-1 169 of 170). | measured faster on the MI100 |
 | NUMA | The engine starts with a "local allocation" memory policy (`STRATA_LOCAL_MEMPOLICY=0` turns it off) | with `kernel.numa_balancing=1` the GPU driver stopped the engine's queues for 50-740 ms at a time |
 | Drafting | Auto uses the MTP draft layer, not DFlash2 | DFlash2 was slower on the MI100 (decode 78 / 71 / 71 against 92 / 89 / 81 tok/s) |
 | Config | `--prefill 16384` and `--kv-grow` instead of `--prefill auto` and KV streaming | prompt 4K 1840 -> 1909 tok/s |
 | hipBLASLt table | none (the engine uses rocBLAS / hipBLAS) | |
+| rocBLAS table | `STRATA_GEMM_PICK=1`: the prompt GEMMs use the rocBLAS solutions in `include/strata/platform/hip_compat/gemm_pick_gfx908.inc`, only on gfx908 with the rocBLAS version it was made with (`STRATA_GEMM_PICK=0` turns it off) | rocBLAS's default kernel for M 10240 x K 2560 ran at 27 TF/s, the table's at 109-116 TF/s |
 
 Pictures are on by default and the picture reader runs on the GPU (about 1 GB of VRAM). That leaves fewer experts in VRAM:
 a 4K prompt was about 5% slower (1753 tok/s with pictures on against 1840 with them off). `./setup.sh --setup --vision cpu` (or `none`)
@@ -664,6 +665,10 @@ the GPU does the rest. `STRATA_PREFILL_CPU_SHARE=0` turns it off.
 | Text, about 1,150 tokens: prompt | 903-961 tok/s | 1039-1179 tok/s |
 | Text, about 2,900 tokens: prompt | 1502-1634 tok/s | 1530-1618 tok/s |
 | standard-v1 tool calls T1-T4, 10 seeds each | 40 of 40 | 40 of 40 |
+
+The rocBLAS table (KL mean 7.8e-4, top-1 139 of 140) made the 1024x1024 picture's prompt 1139 -> 1075 ms and a 1,029-token
+text prompt 814 -> 736 ms (medians of 8). It holds 2 of the 17 prompt GEMM shapes. `terminal/tools/hip/tune_rocblas_gfx908.cpp`
+makes the rest, but it runs full-power GEMMs without pause, and the test host lost power twice a few minutes after starting it.
 
 Tried and not kept for pictures: `STRATA_PF_FEWROWS=1` (no change), other `STRATA_I8_FEWROWS` limits (0, 16, 32: slower),
 a fixed share (0.5, 0.8, 1: no better than `auto`), and an on-demand reader (`"elastic"`): it needs `--vram-elastic`,

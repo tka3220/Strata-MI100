@@ -437,6 +437,9 @@ std::vector<std::pair<std::string, std::string>> gfx908_default_env(const char* 
         // non-resident experts few tokens route to.  Pictures: a 640x480 picture's first token 0.94 -> 0.70 s, 1024x1024 1.77 -> 1.47 s; text
         // 1,539 tokens 1319 -> 1559 tok/s, 1K prompts 950 -> 1160 tok/s.  Output-changing: KL mean 1.3e-3, top-1 169/170 (CLI, long.tok).
         {"STRATA_PREFILL_CPU_SHARE", "auto"},
+        // the prompt GEMMs' rocBLAS solutions from the gfx908 table (hip_compat/gemm_pick.hpp): rocBLAS's default kernel for
+        // M 10240 x K 2560 runs at 27 TF/s on gfx908, the table's at 109-116 TF/s
+        {"STRATA_GEMM_PICK", "1"},
     };
 }
 

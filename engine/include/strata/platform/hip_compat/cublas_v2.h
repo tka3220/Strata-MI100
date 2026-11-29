@@ -12,7 +12,12 @@
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasSetStream hipblasSetStream
+#if defined(STRATA_GEMM_PICK_AVAILABLE)
+#include "gemm_pick.hpp"
+#define cublasGemmEx strata_gemm_pick::gemm_ex   // hipblasGemmEx, with the gfx908 solution table's pick where it has one
+#else
 #define cublasGemmEx hipblasGemmEx
+#endif
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
