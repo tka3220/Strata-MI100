@@ -3062,29 +3062,14 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
             if (r_load < n_out) {
                 const uint8_t* w_src = weights + (size_t) r_load * row_bytes + (size_t) sb_idx * 210u;
                 const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
-                const bool safe_u4 = (r_load + 1 < n_out) || (sb_idx + 1 < n_sb);
-                if (safe_u4 && (uaddr & 2u) == 0u) {
+                const bool safe_u4 = ((r_load + 1 < n_out) || (sb_idx + 1 < n_sb)) && ((uaddr & 1u) == 0u);
+                if (safe_u4) {
                     const uint4* w_al = reinterpret_cast<const uint4*>(uaddr & ~uintptr_t(15u));
                     if (w_col < 14) {
                         reinterpret_cast<uint4*>(w_dst)[w_col] = w_al[w_col];
                     }
-                } else if ((uaddr & 2u) == 0u) {
-                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr);
-                    uint32_t* w_dst32 = reinterpret_cast<uint32_t*>(w_dst);
-#pragma unroll
-                    for (int k = w_col; k < 52; k += 16) w_dst32[k] = w_al[k];
-                    if (w_col == 0) {
-                        *reinterpret_cast<uint16_t*>(w_dst + 208) = *reinterpret_cast<const uint16_t*>(w_src + 208);
-                    }
                 } else {
-                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr & ~uintptr_t(3u));
-                    uint16_t* w_dst16 = reinterpret_cast<uint16_t*>(w_dst);
-#pragma unroll
-                    for (int k = w_col; k < 53; k += 16) {
-                        const uint32_t v = w_al[k];
-                        if (k > 0) w_dst16[2 * k - 1] = (uint16_t) (v & 0xFFFFu);
-                        w_dst16[2 * k] = (uint16_t) (v >> 16);
-                    }
+                    for (int k = w_col; k < 210; k += 16) w_dst[k] = w_src[k];
                 }
             } else if (w_col == 0) {
                 *reinterpret_cast<uint16_t*>(w_dst + 208) = 0u;
@@ -3093,6 +3078,12 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
         __syncthreads();
 
         // 3. MFMA 16x16x16i8 over 4 sub-blocks per warp, reusing x_i8 across BM_TILES
+        auto lds_u32 = [](const uint8_t* p, uint32_t off) -> uint32_t {
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p) + off;
+            if ((a & 3u) == 0u) return *reinterpret_cast<const uint32_t*>(a);
+            const uint32_t* p4 = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3u));
+            return (p4[0] >> 16) | (p4[1] << 16);
+        };
         float d_all[BM_TILES];
         uint32_t qh[BM_TILES], ql_a[BM_TILES], ql_b[BM_TILES];
         const int8_t* sc_p[BM_TILES];
@@ -3104,17 +3095,17 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
             if (r_comp < n_out) {
                 const uint8_t* w_src = weights + (size_t) r_comp * row_bytes + (size_t) sb_idx * 210u;
                 const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
-                const bool safe_u4 = (r_comp + 1 < n_out) || (sb_idx + 1 < n_sb);
-                if (safe_u4 && (uaddr & 2u) == 0u) lds_off = (uint32_t) (uaddr & 12u);
+                const bool safe_u4 = ((r_comp + 1 < n_out) || (sb_idx + 1 < n_sb)) && ((uaddr & 1u) == 0u);
+                if (safe_u4) lds_off = (uint32_t) (uaddr & 15u);
             }
             const uint8_t* blk = sm.st[buf].w + lr * 224 + lds_off;
             d_all[bt] = (r_comp < n_out)
                 ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk + 208)))
                 : 0.0f;
             sc_p[bt] = reinterpret_cast<const int8_t*>(blk + 192);
-            qh[bt] = *reinterpret_cast<const uint32_t*>(blk + 128 + 32 * n_half + l0 + kg * 4);
-            ql_a[bt] = *reinterpret_cast<const uint32_t*>(blk + 64 * n_half + l0 + kg * 4);
-            ql_b[bt] = *reinterpret_cast<const uint32_t*>(blk + 64 * n_half + 32 + l0 + kg * 4);
+            qh[bt] = lds_u32(blk, (uint32_t) (128 + 32 * n_half + l0 + kg * 4));
+            ql_a[bt] = lds_u32(blk, (uint32_t) (64 * n_half + l0 + kg * 4));
+            ql_b[bt] = lds_u32(blk, (uint32_t) (64 * n_half + 32 + l0 + kg * 4));
         }
 
 #pragma unroll
@@ -3245,29 +3236,14 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
             if (r_load < n_out) {
                 const uint8_t* w_src = weights + (size_t) r_load * row_bytes + (size_t) sb_idx * 210u;
                 const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
-                const bool safe_u4 = (r_load + 1 < n_out) || (sb_idx + 1 < n_sb);
-                if (safe_u4 && (uaddr & 2u) == 0u) {
+                const bool safe_u4 = ((r_load + 1 < n_out) || (sb_idx + 1 < n_sb)) && ((uaddr & 1u) == 0u);
+                if (safe_u4) {
                     const uint4* w_al = reinterpret_cast<const uint4*>(uaddr & ~uintptr_t(15u));
                     if (w_col < 14) {
                         reinterpret_cast<uint4*>(w_dst)[w_col] = w_al[w_col];
                     }
-                } else if ((uaddr & 2u) == 0u) {
-                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr);
-                    uint32_t* w_dst32 = reinterpret_cast<uint32_t*>(w_dst);
-#pragma unroll
-                    for (int k = w_col; k < 52; k += 16) w_dst32[k] = w_al[k];
-                    if (w_col == 0) {
-                        *reinterpret_cast<uint16_t*>(w_dst + 208) = *reinterpret_cast<const uint16_t*>(w_src + 208);
-                    }
                 } else {
-                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr & ~uintptr_t(3u));
-                    uint16_t* w_dst16 = reinterpret_cast<uint16_t*>(w_dst);
-#pragma unroll
-                    for (int k = w_col; k < 53; k += 16) {
-                        const uint32_t v = w_al[k];
-                        if (k > 0) w_dst16[2 * k - 1] = (uint16_t) (v & 0xFFFFu);
-                        w_dst16[2 * k] = (uint16_t) (v >> 16);
-                    }
+                    for (int k = w_col; k < 210; k += 16) w_dst[k] = w_src[k];
                 }
             } else if (w_col == 0) {
                 *reinterpret_cast<uint16_t*>(w_dst + 208) = 0u;
@@ -3275,6 +3251,12 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
         }
         __syncthreads();
 
+        auto lds_u32 = [](const uint8_t* p, uint32_t off) -> uint32_t {
+            const uintptr_t a = reinterpret_cast<uintptr_t>(p) + off;
+            if ((a & 3u) == 0u) return *reinterpret_cast<const uint32_t*>(a);
+            const uint32_t* p4 = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3u));
+            return (p4[0] >> 16) | (p4[1] << 16);
+        };
         float d_all[BM_TILES];
         uint32_t qh[BM_TILES], ql_a[BM_TILES], ql_b[BM_TILES];
         const int8_t* sc_p[BM_TILES];
@@ -3286,17 +3268,17 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
             if (r_comp < n_out) {
                 const uint8_t* w_src = weights + (size_t) r_comp * row_bytes + (size_t) sb_idx * 210u;
                 const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
-                const bool safe_u4 = (r_comp + 1 < n_out) || (sb_idx + 1 < n_sb);
-                if (safe_u4 && (uaddr & 2u) == 0u) lds_off = (uint32_t) (uaddr & 12u);
+                const bool safe_u4 = ((r_comp + 1 < n_out) || (sb_idx + 1 < n_sb)) && ((uaddr & 1u) == 0u);
+                if (safe_u4) lds_off = (uint32_t) (uaddr & 15u);
             }
             const uint8_t* blk = sm.st.w + lr * 224 + lds_off;
             d_all[bt] = (r_comp < n_out)
                 ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk + 208)))
                 : 0.0f;
             sc_p[bt] = reinterpret_cast<const int8_t*>(blk + 192);
-            qh[bt] = *reinterpret_cast<const uint32_t*>(blk + 128 + 32 * n_half + l0 + kg * 4);
-            ql_a[bt] = *reinterpret_cast<const uint32_t*>(blk + 64 * n_half + l0 + kg * 4);
-            ql_b[bt] = *reinterpret_cast<const uint32_t*>(blk + 64 * n_half + 32 + l0 + kg * 4);
+            qh[bt] = lds_u32(blk, (uint32_t) (128 + 32 * n_half + l0 + kg * 4));
+            ql_a[bt] = lds_u32(blk, (uint32_t) (64 * n_half + l0 + kg * 4));
+            ql_b[bt] = lds_u32(blk, (uint32_t) (64 * n_half + 32 + l0 + kg * 4));
         }
 
 #pragma unroll

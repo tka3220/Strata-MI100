@@ -1181,7 +1181,7 @@ static bool bf16_tc_dsm_ks_dispatch(int ks_req, const float* x, int64_t ldx, con
 typedef float hip_bf16_f32x4 __attribute__((ext_vector_type(4)));
 
 template <int KS>
-__global__ void __launch_bounds__(256) bf16_gemm_mfma_hip_kernel(
+__global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
     const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
     float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
     const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux) {
@@ -1228,9 +1228,9 @@ __global__ void __launch_bounds__(256) bf16_gemm_mfma_hip_kernel(
 
     const int m0 = (int) blockIdx.x * 16;
     const int ks = (int) blockIdx.y;
-    const int k_per_ks = n_in / KS;
-    const int k_start = ks * k_per_ks;
-    const int k_end = k_start + k_per_ks;
+    const int n_k64 = n_in >> 6;
+    const int k_start = ((n_k64 * ks) / KS) * 64;
+    const int k_end = ((n_k64 * (ks + 1)) / KS) * 64;
     const int wave = tid >> 6;
     const int lane = tid & 63;
     const int idx = lane & 15;
@@ -1326,7 +1326,21 @@ static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
         (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 7u) != 0)
         return false;
     const unsigned gm = (unsigned) ((n_out + 15) / 16) + (w_aux != nullptr ? 1u : 0u);
-    if (n_out <= 256 && n_in >= 1024 && (n_in % 512) == 0) {
+    static const bool ks_fit120 = [] {
+        const char* v = std::getenv("STRATA_HIP_BF16_KS7");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    if (ks_fit120 && gm <= 17u && n_in >= 1024) {
+        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_gemm_mfma_hip_kernel<7><<<dim3(gm, 7u), 256, 0, st>>>(
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+    } else if (ks_fit120 && gm <= 40u && n_in >= 1024) {
+        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_gemm_mfma_hip_kernel<3><<<dim3(gm, 3u), 256, 0, st>>>(
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+    } else if (n_out <= 256 && n_in >= 1024 && (n_in % 512) == 0) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
         bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
         bf16_gemm_mfma_hip_kernel<8><<<dim3(gm, 8u), 256, 0, st>>>(
