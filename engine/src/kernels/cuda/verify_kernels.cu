@@ -2930,6 +2930,160 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
 }
 #endif  // !__HIPCC__
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ int32_t topk_256x8_wave64(const float* __restrict__ logits,
+                                                      int32_t* __restrict__ ids,
+                                                      float* __restrict__ weights) {
+    const int lane = (int) threadIdx.x;   // 0..63
+    const float4 v4 = *reinterpret_cast<const float4*>(logits + lane * 4);
+    float values[4] = {
+        __isnanf(v4.x) ? -3.402823466e+38f : v4.x,
+        __isnanf(v4.y) ? -3.402823466e+38f : v4.y,
+        __isnanf(v4.z) ? -3.402823466e+38f : v4.z,
+        __isnanf(v4.w) ? -3.402823466e+38f : v4.w
+    };
+    const int base_id = lane * 4;
+    float sel_logit = -3.402823466e+38f;
+    float top0_logit = -3.402823466e+38f;
+    int32_t sel_eid = -1;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        float best = values[0];
+        int expert = base_id;
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (values[i] > best) { best = values[i]; expert = base_id + i; }
+        }
+#pragma unroll
+        for (int mask = 32; mask; mask >>= 1) {
+            const float other = __shfl_xor(best, mask, 64);
+            const int other_id = __shfl_xor(expert, mask, 64);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if (rank == 0) top0_logit = best;
+        if ((expert >> 2) == lane) {
+            values[expert & 3] = -INFINITY;
+        }
+        if (rank == lane) { sel_logit = best; sel_eid = expert; }
+    }
+    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor(selected_sum, mask, 64);
+    selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+    if (lane < 8) {
+        ids[lane] = sel_eid;
+        weights[lane] = w_raw / selected_sum;
+    }
+    return sel_eid;
+}
+
+__global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
+    const int32_t* __restrict__ res, const uint8_t* cache_base,
+    const unsigned long long* __restrict__ slot_off, long long blob,
+    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    __shared__ int32_t s_ids[512];
+    __shared__ int32_t s_cnt[256];
+    __shared__ int32_t s_grp_start[256];
+    __shared__ int32_t s_bin_cnt[64];
+    __shared__ int32_t s_bin_grp_base[64];
+    __shared__ int32_t s_bin_ent_base[64];
+    __shared__ int32_t s_err;
+
+    const int lane = (int) threadIdx.x;   // 0..63
+    const int warp = (int) threadIdx.y;   // 0..7
+    const int tid = warp * 64 + lane;     // 0..511
+    if (tid < 256) s_cnt[tid] = 0;
+    if (tid < 64) s_bin_cnt[tid] = 0;
+    if (tid == 0) s_err = 0;
+
+    for (int tk = warp; tk < n_tok; tk += 8) {
+        const int32_t sel_eid = topk_256x8_wave64(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
+    }
+    __syncthreads();
+
+    const int n = n_tok * 8;
+    int32_t eid = -1;
+    int32_t rank_in_grp = 0;
+    if (tid < n) {
+        eid = s_ids[tid];
+        const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
+        if (slot < 0) s_err = 1;
+        else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+    }
+    __syncthreads();
+    if (s_err != 0) {
+        if (tid == 0) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    int my_cnt = 0;
+    int my_bin = 0;
+    int rank_in_bin = 0;
+    if (tid < 256) {
+        my_cnt = s_cnt[tid];
+        if (my_cnt > 0) {
+            my_bin = 64 - my_cnt;
+            rank_in_bin = atomicAdd(&s_bin_cnt[my_bin], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        const int bg = s_bin_cnt[tid];
+        const int be = bg * (64 - tid);
+        const int b_pack = (be << 16) | bg;
+        int b_pref = b_pack;
+#pragma unroll
+        for (int d = 1; d < 64; d <<= 1) {
+            const int up = __shfl_up(b_pref, d, 64);
+            if (lane >= d) b_pref += up;
+        }
+        const int excl = b_pref - b_pack;
+        s_bin_grp_base[tid] = excl & 0xffff;
+        s_bin_ent_base[tid] = excl >> 16;
+        if (tid == 63) {
+            const int n_grp = b_pref & 0xffff;
+            start[n_grp] = n;
+            start2[0] = n;
+            counts[0] = n_grp;
+            counts[1] = n;
+            counts[2] = 0;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 256 && my_cnt > 0) {
+        const int grp_idx = s_bin_grp_base[my_bin] + rank_in_bin;
+        const int ent_start = s_bin_ent_base[my_bin] + rank_in_bin * my_cnt;
+        const int32_t slot = res[tid];
+        s_grp_start[tid] = ent_start;
+        ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp_idx] = ent_start;
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        const int out_idx = s_grp_start[eid] + rank_in_grp;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid >> 3;
+    }
+}
+#endif
+
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
@@ -4229,7 +4383,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
-    route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, (cudaStream_t) stream>>>(
+    route_and_plan_256x8_hip_w64_kernel<<<dim3(1), dim3(64, 8), 0, (cudaStream_t) stream>>>(
         logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     check("route_and_plan_256x8_hip");
 }
