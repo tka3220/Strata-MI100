@@ -4649,7 +4649,7 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            __syncthreads();   // the previous chunk is done with s_x
+            if (e > e0) __syncthreads();   // the previous chunk is done with s_x
             for (int i = threadIdx.x; i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -5003,10 +5003,15 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             const char* v = std::getenv("STRATA_HIP_GU_RPW");
             return (v && v[0]) ? std::atoi(v) : 1;
         }();
+        static const bool hip_gu_lx = [] {
+            const char* v = std::getenv("STRATA_HIP_GU_LX");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
         if (hip_gu_rpw > 0 && !g_old_kernels && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
             if (hip_gu_rpw == 1) {
                 const dim3 g1((unsigned) (2 * L.n_ff / GU_ROWS), grid.y);
-                s27_gu_kernel<12, true, 1, false><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                if (hip_gu_lx) s27_gu_kernel<12, true, 1, false><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                else s27_gu_kernel<12, false, 1, false><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
                 return;
             } else if (hip_gu_rpw == 4) {
                 const dim3 g4((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), grid.y);
@@ -6843,7 +6848,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 }
 
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
-template<int TD>
+template<int TD, int PASSES = 4>
 __global__ void __launch_bounds__(256) hip_down_sub16_lds_kernel(
         const unsigned long long* __restrict__ grp_ptr,
         const int32_t* __restrict__ grp_start,
@@ -6867,14 +6872,14 @@ __global__ void __launch_bounds__(256) hip_down_sub16_lds_kernel(
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
-        __syncthreads();
+        if (c0 > e0) __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);
             for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
         }
         __syncthreads();
-        for (int p = 0; p < 4; ++p) {
-            const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+        for (int p = 0; p < PASSES; ++p) {
+            const int r = blockIdx.x * (16 * PASSES) + p * 16 + sub_row;
             if (r >= nrow) break;
             const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
             float s[LDS_NT];
@@ -8426,16 +8431,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const char* v = std::getenv("STRATA_HIP_DOWN_SUB16");
             return v == nullptr || v[0] == '\0' || v[0] != '0';
         }();
+        static const int hip_down_passes = [] {
+            const char* v = std::getenv("STRATA_HIP_DOWN_PASSES");
+            return (v && v[0]) ? std::atoi(v) : 2;
+        }();
         if (hip_down_sub16 && L.n_ff == 512 && L.n_embd == 2048 && L.tail_off == 0 && L.had_block == 0 &&
             (L.d_type == 12
 #ifdef STRATA_Q6K_EXPERTS
              || L.d_type == 14
 #endif
              )) {
-            if (L.d_type == 12) hip_down_sub16_lds_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            if (hip_down_passes == 2) {
+                const dim3 gl2((unsigned) ((L.n_embd + 31) / 32), gl.y);
+                if (L.d_type == 12) hip_down_sub16_lds_kernel<12, 2><<<gl2, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 #ifdef STRATA_Q6K_EXPERTS
-            else hip_down_sub16_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else hip_down_sub16_lds_kernel<14, 2><<<gl2, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 #endif
+            } else {
+                if (L.d_type == 12) hip_down_sub16_lds_kernel<12, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#ifdef STRATA_Q6K_EXPERTS
+                else hip_down_sub16_lds_kernel<14, 4><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#endif
+            }
         } else {
 #endif
         const int halo_sub512 = (strata::core::halo_q4_fast() || env_on("STRATA_DOWN_SUB16")) ? 1 : 0;

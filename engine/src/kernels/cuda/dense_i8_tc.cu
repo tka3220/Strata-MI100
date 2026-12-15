@@ -3501,6 +3501,17 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_pair_kernel(
 }  // namespace
 #endif
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256) hip_zero2_kernel(uint4* __restrict__ y1, uint4* __restrict__ y2, size_t n_u4) {
+    const size_t i = (size_t) blockIdx.x * 256u + (size_t) threadIdx.x;
+    if (i < n_u4) {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        y1[i] = z;
+        y2[i] = z;
+    }
+}
+#endif
+
 bool dense_i8_tc_hip_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
@@ -3518,8 +3529,14 @@ bool dense_i8_tc_hip_mmvq_pair(int ggml_type, const void* w1, const void* w2, co
     else if (total_ctas <= 128u && n_sb >= 2) ks = 2u;
     if (ks > 1u) {
         const size_t ybytes = (size_t) T * (size_t) n_out * sizeof(float);
-        (void) cudaMemsetAsync(y1, 0, ybytes, s);
-        (void) cudaMemsetAsync(y2, 0, ybytes, s);
+        if ((ybytes & 15u) == 0 && (((uintptr_t) y1 & 15u) == 0) && (((uintptr_t) y2 & 15u) == 0)) {
+            const size_t n_u4 = ybytes >> 4;
+            hip_zero2_kernel<<<(unsigned) ((n_u4 + 255u) / 256u), 256, 0, s>>>(
+                reinterpret_cast<uint4*>(y1), reinterpret_cast<uint4*>(y2), n_u4);
+        } else {
+            (void) cudaMemsetAsync(y1, 0, ybytes, s);
+            (void) cudaMemsetAsync(y2, 0, ybytes, s);
+        }
         dense_i8_tc_hip_q4k_pair_kernel<1, true><<<dim3(gm, 2u, ks), 256, 0, s>>>(
             reinterpret_cast<const uint8_t*>(w1), reinterpret_cast<const uint8_t*>(w2),
             reinterpret_cast<const Q81Block*>(x_q8_1), y1, y2, n_in, n_out, T);
@@ -3554,9 +3571,16 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
     else if (grid <= 192u && n_sb >= 2) ks = 2u;
 
     if (ggml_type == kTypeQ6_K) {
+        static const bool q6k_bm2 = [] {
+            const char* v = std::getenv("STRATA_HIP_Q6K_BM2");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
         if (ks > 1u) {
             (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
             dense_i8_tc_hip_q6k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else if (q6k_bm2 && n_out >= 4096) {
+            const unsigned g2 = (unsigned) ((n_out + 31) / 32);
+            dense_i8_tc_hip_q6k_kernel<2, false><<<g2, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
             dense_i8_tc_hip_q6k_kernel<1, false><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         }
