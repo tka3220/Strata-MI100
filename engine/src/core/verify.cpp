@@ -7243,6 +7243,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
+    if (ar_on() && !batch_ple_pending_) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+        *(volatile uint32_t*) h_flag_ = 1;
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);

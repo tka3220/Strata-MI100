@@ -2989,7 +2989,7 @@ using hip_i32x4 = int __attribute__((ext_vector_type(4)));
 // MI100 (gfx908) MFMA 16x16x16i8 single-pass Q6_K dense GEMM for T <= 16.
 // 4 wave64 warps (256 threads) per CTA, 16*BM_TILES output rows per CTA, 256-elem K super-blocks double-buffered in LDS.
 template <int BM_TILES, bool SPLIT_K>
-__global__ void __launch_bounds__(256) dense_i8_tc_hip_q6k_kernel(
+__global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if defined(__gfx908__)
@@ -3014,7 +3014,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q6k_kernel(
         struct {
             alignas(16) int8_t xq[16 * 256];
             alignas(16) float dx[16 * 8];
-            alignas(16) uint8_t w[BM * 212];
+            alignas(16) uint8_t w[BM * 224];
         } st[2];
         alignas(16) float red[4][BM][16];
     } sm;
@@ -3053,17 +3053,23 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q6k_kernel(
                 if (lane4 == 0) sm.st[buf].dx[blk_lin] = 0.0f;
             }
         }
-        // 2. Cooperative aligned uint32_t load of BM rows x 210B Q6_K weights (2x fewer loads than uint16)
+        // 2. Cooperative aligned uint4 load of BM rows x 210B Q6_K weights (4-byte aligned in LDS)
 #pragma unroll
         for (int bt = 0; bt < BM_TILES; ++bt) {
             const int lr = bt * 16 + w_row;
             const int r_load = m0 + lr;
-            uint8_t* w_dst = sm.st[buf].w + lr * 212;
+            uint8_t* w_dst = sm.st[buf].w + lr * 224;
             if (r_load < n_out) {
                 const uint8_t* w_src = weights + (size_t) r_load * row_bytes + (size_t) sb_idx * 210u;
                 const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
-                const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr & ~uintptr_t(3u));
-                if ((uaddr & 2u) == 0u) {
+                const bool safe_u4 = (r_load + 1 < n_out) || (sb_idx + 1 < n_sb);
+                if (safe_u4 && (uaddr & 2u) == 0u) {
+                    const uint4* w_al = reinterpret_cast<const uint4*>(uaddr & ~uintptr_t(15u));
+                    if (w_col < 14) {
+                        reinterpret_cast<uint4*>(w_dst)[w_col] = w_al[w_col];
+                    }
+                } else if ((uaddr & 2u) == 0u) {
+                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr);
                     uint32_t* w_dst32 = reinterpret_cast<uint32_t*>(w_dst);
 #pragma unroll
                     for (int k = w_col; k < 52; k += 16) w_dst32[k] = w_al[k];
@@ -3071,6 +3077,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q6k_kernel(
                         *reinterpret_cast<uint16_t*>(w_dst + 208) = *reinterpret_cast<const uint16_t*>(w_src + 208);
                     }
                 } else {
+                    const uint32_t* w_al = reinterpret_cast<const uint32_t*>(uaddr & ~uintptr_t(3u));
                     uint16_t* w_dst16 = reinterpret_cast<uint16_t*>(w_dst);
 #pragma unroll
                     for (int k = w_col; k < 53; k += 16) {
@@ -3092,8 +3099,16 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q6k_kernel(
 #pragma unroll
         for (int bt = 0; bt < BM_TILES; ++bt) {
             const int lr = bt * 16 + idx;
-            const uint8_t* blk = sm.st[buf].w + lr * 212;
-            d_all[bt] = ((m0 + lr) < n_out)
+            const int r_comp = m0 + lr;
+            uint32_t lds_off = 0u;
+            if (r_comp < n_out) {
+                const uint8_t* w_src = weights + (size_t) r_comp * row_bytes + (size_t) sb_idx * 210u;
+                const uintptr_t uaddr = reinterpret_cast<uintptr_t>(w_src);
+                const bool safe_u4 = (r_comp + 1 < n_out) || (sb_idx + 1 < n_sb);
+                if (safe_u4 && (uaddr & 2u) == 0u) lds_off = (uint32_t) (uaddr & 12u);
+            }
+            const uint8_t* blk = sm.st[buf].w + lr * 224 + lds_off;
+            d_all[bt] = (r_comp < n_out)
                 ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk + 208)))
                 : 0.0f;
             sc_p[bt] = reinterpret_cast<const int8_t*>(blk + 192);
