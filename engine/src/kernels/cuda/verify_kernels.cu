@@ -2644,7 +2644,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && (!defined(__HIPCC__) || defined(STRATA_HIP_GFX906))
+#if (defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)) && (!defined(__HIPCC__) || defined(STRATA_HIP_GFX906))
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA + MI100 w64 path.
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
@@ -4220,7 +4220,7 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     check("router_gemv_and_plan_256x8");
     return true;
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: w64 fused router+plan on MI100 (gfx908); other fused kernels CUDA-only
+#elif defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)   // HIP: w64 fused router+plan on MI100 (gfx908); other fused kernels CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 #if defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)

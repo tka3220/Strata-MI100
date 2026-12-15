@@ -3515,7 +3515,7 @@ bool dense_i8_tc_hip_mmvq_pair(int ggml_type, const void* w1, const void* w2, co
     const unsigned total_ctas = gm * 2u;
     unsigned ks = 1u;
     if (total_ctas <= 64u && n_sb >= 4) ks = 4u;
-    else if (total_ctas <= 256u && n_sb >= 2) ks = 2u;
+    else if (total_ctas <= 128u && n_sb >= 2) ks = 2u;
     if (ks > 1u) {
         const size_t ybytes = (size_t) T * (size_t) n_out * sizeof(float);
         (void) cudaMemsetAsync(y1, 0, ybytes, s);
@@ -3551,7 +3551,7 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
     unsigned ks = 1u;
     if (grid <= 64u && n_sb >= 8) ks = 8u;
     else if (grid <= 128u && n_sb >= 4) ks = 4u;
-    else if (grid <= 256u && n_sb >= 2) ks = 2u;
+    else if (grid <= 192u && n_sb >= 2) ks = 2u;
 
     if (ggml_type == kTypeQ6_K) {
         if (ks > 1u) {

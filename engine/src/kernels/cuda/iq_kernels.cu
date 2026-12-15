@@ -5001,7 +5001,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     if constexpr (TG == 12) {
         static const int hip_gu_rpw = [] {
             const char* v = std::getenv("STRATA_HIP_GU_RPW");
-            return (v && v[0]) ? std::atoi(v) : 2;
+            return (v && v[0]) ? std::atoi(v) : 1;
         }();
         if (hip_gu_rpw > 0 && !g_old_kernels && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
             if (hip_gu_rpw == 1) {

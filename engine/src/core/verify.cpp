@@ -3621,7 +3621,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
         bool plan_fused = false;
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
 #if defined(STRATA_HIP_GFX906)
@@ -3646,14 +3646,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                     router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router (loop): " + std::string(e.what()); return false; }
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
         } else if (route_native_multi) {
 #else
         } else if (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
                    w_router->data != nullptr && native_router_enabled() && NE == 512 && K == 10) {
 #endif
 #else
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
         if (route_native_multi) {
 #else
         if (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
@@ -3661,7 +3661,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
                 bool router_fused_done = false;
                 if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
                     router_gemv_and_plan_256x8_enabled()) {
@@ -3692,7 +3692,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
                     static const bool route_w64_on = [] {
                         const char* v = std::getenv("STRATA_ROUTE_W64");
@@ -3706,12 +3706,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              (long long) max_t_ * K, cs, m_plan_err_);
                         plan_fused = true;
                     } else {
+#ifdef STRATA_Q4_OPT
                         native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+#else
+                        router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+#endif
                     }
                 } else
 #endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
                 }
 #endif
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -3755,7 +3759,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               strata::core::tail_skip_rank(), cs);
         }
         if (ar_on()) {
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
             if (!plan_fused)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
