@@ -3189,7 +3189,7 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
 
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[16 * 256];
+            alignas(16) int8_t xq[16 * 260];
             alignas(16) float dx[16 * 8];
             alignas(16) uint8_t w[BM * 224];
         } st;
@@ -3220,11 +3220,15 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
             const int b_idx = blk_lin & 7;
             if (t_idx < T) {
                 const Q81Block* bp = xq + (size_t) t_idx * nb32 + sb_idx * 8 + b_idx;
-                *reinterpret_cast<uint2*>(sm.st.xq + blk_lin * 32 + lane4 * 8) =
-                    *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                const uint2 qv = *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                uint32_t* xdst = reinterpret_cast<uint32_t*>(sm.st.xq + t_idx * 260 + b_idx * 32 + lane4 * 8);
+                xdst[0] = qv.x;
+                xdst[1] = qv.y;
                 if (lane4 == 0) sm.st.dx[blk_lin] = __low2float(bp->ds);
             } else {
-                *reinterpret_cast<uint2*>(sm.st.xq + blk_lin * 32 + lane4 * 8) = make_uint2(0u, 0u);
+                uint32_t* xdst = reinterpret_cast<uint32_t*>(sm.st.xq + t_idx * 260 + b_idx * 32 + lane4 * 8);
+                xdst[0] = 0u;
+                xdst[1] = 0u;
                 if (lane4 == 0) sm.st.dx[blk_lin] = 0.0f;
             }
         }
@@ -3286,7 +3290,7 @@ __global__ void __launch_bounds__(256, MIN_CTAS) dense_i8_tc_hip_q6k_sb_kernel(
             const int sub = 8 * n_half + 2 * qid + half16;
             const int b32 = sub >> 1;
             const int32_t x_i8 = *reinterpret_cast<const int32_t*>(
-                sm.st.xq + (idx * 8 + b32) * 32 + l0 + kg * 4);
+                sm.st.xq + idx * 260 + b32 * 32 + l0 + kg * 4);
             float dx_v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) dx_v[i] = sm.st.dx[(kg * 4 + i) * 8 + b32];
@@ -3499,7 +3503,7 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
 // MI100 (gfx908) MFMA 16x16x16i8 single-pass Q4_K dense GEMM for T <= 16.
 // Double-buffered LDS (1 sync/super-block), vectorized uint4 weight loads, optional Split-K.
 template <int BM_TILES, bool SPLIT_K>
-__global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_kernel(
+__global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if defined(__gfx908__)
@@ -3522,7 +3526,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_kernel(
 
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[16 * 256];
+            alignas(16) int8_t xq[16 * 260];
             alignas(16) float dx[16 * 8];
             alignas(16) float xs[16 * 8];
             alignas(16) uint8_t w[BM * 144];
@@ -3550,17 +3554,20 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_kernel(
             const int blk_lin = pass * 64 + g4;
             const int t_idx = blk_lin >> 3;
             const int b_idx = blk_lin & 7;
+            uint32_t* xdst = reinterpret_cast<uint32_t*>(sm.st[buf].xq + t_idx * 260 + b_idx * 32 + lane4 * 8);
             if (t_idx < T) {
                 const Q81Block* bp = xq + (size_t) t_idx * nb32 + sb_idx * 8 + b_idx;
-                *reinterpret_cast<uint2*>(sm.st[buf].xq + blk_lin * 32 + lane4 * 8) =
-                    *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                const uint2 qv = *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                xdst[0] = qv.x;
+                xdst[1] = qv.y;
                 if (lane4 == 0) {
                     const half2 ds = bp->ds;
                     sm.st[buf].dx[blk_lin] = __low2float(ds);
                     sm.st[buf].xs[blk_lin] = __high2float(ds);
                 }
             } else {
-                *reinterpret_cast<uint2*>(sm.st[buf].xq + blk_lin * 32 + lane4 * 8) = make_uint2(0u, 0u);
+                xdst[0] = 0u;
+                xdst[1] = 0u;
                 if (lane4 == 0) {
                     sm.st[buf].dx[blk_lin] = 0.0f;
                     sm.st[buf].xs[blk_lin] = 0.0f;
@@ -3604,8 +3611,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_kernel(
 #pragma unroll
         for (int hi = 0; hi < 2; ++hi) {
             const int b = 2 * j + hi;
-            const int32_t x0 = *reinterpret_cast<const int32_t*>(sm.st[buf].xq + (idx * 8 + b) * 32 + kg * 4);
-            const int32_t x1 = *reinterpret_cast<const int32_t*>(sm.st[buf].xq + (idx * 8 + b) * 32 + 16 + kg * 4);
+            const int32_t x0 = *reinterpret_cast<const int32_t*>(sm.st[buf].xq + idx * 260 + b * 32 + kg * 4);
+            const int32_t x1 = *reinterpret_cast<const int32_t*>(sm.st[buf].xq + idx * 260 + b * 32 + 16 + kg * 4);
             float dx_v[4], xs_v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
