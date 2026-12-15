@@ -1242,7 +1242,7 @@ __global__ void __launch_bounds__(256) bf16_gemm_mfma_hip_kernel(
         struct {
             alignas(16) float sx[16][64];
             alignas(16) uint16_t sw[16][64];
-        } st;
+        } st[2];
         alignas(16) float red[4][16][16];
     } sm;
 
@@ -1250,23 +1250,34 @@ __global__ void __launch_bounds__(256) bf16_gemm_mfma_hip_kernel(
     const int load_row = (m0 + gr < n_out) ? (m0 + gr) : 0;
     const uint16_t* wrow = w + (size_t) load_row * n_in;
 
-    for (int k0 = k_start; k0 < k_end; k0 += 64) {
+    auto load_tile = [&](int buf, int k0) {
         if (gr < n_tok) {
-            *reinterpret_cast<float4*>(&sm.st.sx[gr][gc * 4]) =
+            *reinterpret_cast<float4*>(&sm.st[buf].sx[gr][gc * 4]) =
                 *reinterpret_cast<const float4*>(x + (size_t) gr * ldx + k0 + gc * 4);
         }
-        *reinterpret_cast<uint2*>(&sm.st.sw[gr][gc * 4]) =
+        *reinterpret_cast<uint2*>(&sm.st[buf].sw[gr][gc * 4]) =
             *reinterpret_cast<const uint2*>(wrow + k0 + gc * 4);
-        __syncthreads();
+    };
+
+    load_tile(0, k_start);
+    __syncthreads();
+
+    int cur = 0;
+    for (int k0 = k_start; k0 < k_end; k0 += 64) {
+        const int nxt = cur ^ 1;
+        if (k0 + 64 < k_end) {
+            load_tile(nxt, k0 + 64);
+        }
 
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int kk = wave * 16 + s * 4 + kg;
-            const float xv = (idx < n_tok) ? sm.st.sx[idx][kk] : 0.0f;
-            const float wv = f32_from_bf16(sm.st.sw[idx][kk]);
+            const float xv = (idx < n_tok) ? sm.st[cur].sx[idx][kk] : 0.0f;
+            const float wv = f32_from_bf16(sm.st[cur].sw[idx][kk]);
             acc = __builtin_amdgcn_mfma_f32_16x16x4f32(xv, wv, acc, 0, 0, 0);
         }
         __syncthreads();
+        cur = nxt;
     }
 
 #pragma unroll
@@ -1315,7 +1326,12 @@ static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
         (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 7u) != 0)
         return false;
     const unsigned gm = (unsigned) ((n_out + 15) / 16) + (w_aux != nullptr ? 1u : 0u);
-    if (n_out <= 512 && n_in >= 1024 && (n_in % 256) == 0) {
+    if (n_out <= 256 && n_in >= 1024 && (n_in % 512) == 0) {
+        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_gemm_mfma_hip_kernel<8><<<dim3(gm, 8u), 256, 0, st>>>(
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+    } else if (n_out <= 512 && n_in >= 1024 && (n_in % 256) == 0) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
         bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
         bf16_gemm_mfma_hip_kernel<4><<<dim3(gm, 4u), 256, 0, st>>>(
