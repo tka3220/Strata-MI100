@@ -34,6 +34,11 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+/// MI100 (gfx908) MFMA v_mfma_i32_16x16x16i8 single-pass dense Q4_K / Q6_K MMVQ for T in [1..16].
+/// Returns true if launched; false if unsupported or disabled via STRATA_HIP_MFMA_DENSE=0.
+bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                          int n_in, int n_out, int T, void* stream);
+
 /// Verify policy for T<=8: FUSE override or nv8211 default, unless K512 is disabled.
 bool dense_i8_tc_q8_small_fuse_enabled();
 

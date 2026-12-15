@@ -6263,7 +6263,7 @@ void fused_gr_v3_print_resources() {
 // Avoids 2x-4x repeated reads of w_down & w_up at T=16..32 by running 1 norm+quant pass, 1 dense_i8_tc_mmvq(Q8_0)
 // pass for w_down, 1 dense_i8_tc_mmvq(Q8_0) pass for w_up, and 1 fused mix+Q8_1 pass! (STRATA_HC_WIDE=0 disables.)
 namespace {
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 struct WideGrQ81Block {
     __half2 ds;
     int8_t qs[32];
@@ -6634,7 +6634,125 @@ __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
     }
 }
 
-#if STRATA_VERIFY_MAX_T >= 16
+#if defined(STRATA_HIP_GFX906)
+typedef int32_t strata_i32x4_v __attribute__((ext_vector_type(4)));
+
+// Single-pass Q8_0 x Q8_1 wide HC matmuls for gfx908 (T = 9..16) using MI100 MFMA v_mfma_i32_16x16x16i8:
+// each wave64 computes a 16-row x 16-token tile with zero warp shuffles and 100% coalesced output stores.
+__global__ void __launch_bounds__(64) gr_wide_down_q8_hip_kernel(
+    const uint8_t* __restrict__ q8_down, const WideGrQ81Block* __restrict__ xn_q8,
+    float* __restrict__ down_part, int n_tok) {
+    constexpr int NB_D = D / 32;
+    constexpr int KB = NB_D / kWideDownKS;
+    const int ks = (int) blockIdx.y;
+    const int k0 = ks * KB;
+    const int lane = (int) threadIdx.x;
+    const int idx = lane & 15;
+    const int kg = lane >> 4;
+    __shared__ WideGrQ81Block sx[16][KB];
+    const int total_ints = n_tok * KB * 9;
+    int* dst = reinterpret_cast<int*>(&sx[0][0]);
+    for (int i = lane; i < total_ints; i += 64) {
+        const int blk_idx = i / 9;
+        const int word = i - blk_idx * 9;
+        const int t = blk_idx / KB;
+        const int j = blk_idx - t * KB;
+        const int* src = reinterpret_cast<const int*>(&xn_q8[(size_t) t * NB_D + (size_t) (k0 + j)]);
+        dst[i] = src[word];
+    }
+    __syncthreads();
+    const int row = (int) blockIdx.x * 16 + idx;
+    const uint8_t* wrow = q8_down + (size_t) (row < LR ? row : 0) * NB_D * 34u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int jb = 0; jb < KB; ++jb) {
+        const uint8_t* wblk = wrow + (size_t) (k0 + jb) * 34u;
+        const unsigned short dh = (unsigned short) wblk[0] | ((unsigned short) wblk[1] << 8);
+        const float dw = __half2float(__ushort_as_half(dh));
+        int w_lo, w_hi, x_lo = 0, x_hi = 0;
+        __builtin_memcpy(&w_lo, wblk + 2 + kg * 4, 4);
+        __builtin_memcpy(&w_hi, wblk + 18 + kg * 4, 4);
+        if (idx < n_tok) {
+            __builtin_memcpy(&x_lo, sx[idx][jb].qs + kg * 4, 4);
+            __builtin_memcpy(&x_hi, sx[idx][jb].qs + 16 + kg * 4, 4);
+        }
+        strata_i32x4_v dp = {0, 0, 0, 0};
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+        dp = __builtin_amdgcn_mfma_i32_16x16x16i8(x_lo, w_lo, dp, 0, 0, 0);
+        dp = __builtin_amdgcn_mfma_i32_16x16x16i8(x_hi, w_hi, dp, 0, 0, 0);
+#endif
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int tok = kg * 4 + i;
+            if (tok < n_tok) {
+                const float dx = __low2float(sx[tok][jb].ds);
+                acc[i] = fmaf(dw * dx, (float) dp[i], acc[i]);
+            }
+        }
+    }
+    if (row < LR) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int tok = kg * 4 + i;
+            if (tok < n_tok)
+                down_part[((size_t) ks * (size_t) n_tok + (size_t) tok) * LR + row] = acc[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) gr_wide_up_q8_hip_kernel(
+    const uint8_t* __restrict__ q8_up, const WideGrQ81Block* __restrict__ lo_q8,
+    float* __restrict__ u_buf, int n_tok) {
+    constexpr int NB_LR = LR / 32;
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int idx = lane & 15;
+    const int kg = lane >> 4;
+    __shared__ WideGrQ81Block sx[16][NB_LR];
+    const int total_ints = n_tok * NB_LR * 9;
+    int* dst = reinterpret_cast<int*>(&sx[0][0]);
+    const int* src = reinterpret_cast<const int*>(lo_q8);
+    for (int i = tid; i < total_ints; i += 256) dst[i] = src[i];
+    __syncthreads();
+    const int row = (int) blockIdx.x * 64 + wave * 16 + idx;
+    const uint8_t* wrow = q8_up + (size_t) (row < D ? row : 0) * NB_LR * 34u;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int jb = 0; jb < NB_LR; ++jb) {
+        const uint8_t* wblk = wrow + (size_t) jb * 34u;
+        const unsigned short dh = (unsigned short) wblk[0] | ((unsigned short) wblk[1] << 8);
+        const float dw = __half2float(__ushort_as_half(dh));
+        int w_lo, w_hi, x_lo = 0, x_hi = 0;
+        __builtin_memcpy(&w_lo, wblk + 2 + kg * 4, 4);
+        __builtin_memcpy(&w_hi, wblk + 18 + kg * 4, 4);
+        if (idx < n_tok) {
+            __builtin_memcpy(&x_lo, sx[idx][jb].qs + kg * 4, 4);
+            __builtin_memcpy(&x_hi, sx[idx][jb].qs + 16 + kg * 4, 4);
+        }
+        strata_i32x4_v dp = {0, 0, 0, 0};
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+        dp = __builtin_amdgcn_mfma_i32_16x16x16i8(x_lo, w_lo, dp, 0, 0, 0);
+        dp = __builtin_amdgcn_mfma_i32_16x16x16i8(x_hi, w_hi, dp, 0, 0, 0);
+#endif
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int tok = kg * 4 + i;
+            if (tok < n_tok) {
+                const float dx = __low2float(sx[tok][jb].ds);
+                acc[i] = fmaf(dw * dx, (float) dp[i], acc[i]);
+            }
+        }
+    }
+    if (row < D) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int tok = kg * 4 + i;
+            if (tok < n_tok) u_buf[(size_t) tok * D + row] = acc[i];
+        }
+    }
+}
+#endif  // STRATA_HIP_GFX906
+
+#if STRATA_VERIFY_MAX_T >= 16 && !defined(__HIPCC__)
 // ================================ Spec K11-A: Fused Wide-64 HC Pipeline (T = 9..64) ================================
 // 1. gr_wide_norm_q8_smem_kernel: stages R_post*w_norm in SMEM (8 KiB for N=2048), eliminating 336 MB xnp DRAM bounce,
 //    and emits pdl_trigger() after rsqrtf so gr_wide_down_inj prefetches static weights during Pass 2. (0-ULP exact)
@@ -7434,7 +7552,59 @@ static bool hc_wide_enabled() {
 
 static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                              unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
+    if (!hc_wide_enabled() || n_tok <= kFusedGrMaxT || n_tok > 16) return false;
+    if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
+        (D % (32 * kWideDownKS)) != 0 || ((D / 32 / kWideDownKS) % 4) != 0 ||
+        (LR % 128) != 0 || (N % 256) != 0) return false;
+    const bool apply = a[0].apply;
+    const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
+    const bool want_q8 = a[0].q8_mixed != nullptr;
+    constexpr size_t kQ8RowBytes = (size_t) (N / 32) * 36u;
+    for (int t = 0; t < n_tok; ++t) {
+        if (a[t].apply != apply || a[t].q8_down != a[0].q8_down || a[t].q8_up != a[0].q8_up ||
+            a[t].w_norm != a[0].w_norm || a[t].eps != a[0].eps) return false;
+        if (a[t].R != a[0].R + (size_t) t * D || a[t].mixed != a[0].mixed + (size_t) t * N ||
+            a[t].lo != a[0].lo + (size_t) t * LR || a[t].rs != a[0].rs + (size_t) t * HC) return false;
+        if (apply && (a[t].R_out != a[0].R_out + (size_t) t * D ||
+                      a[t].bo_prev != a[0].bo_prev + (size_t) t * N ||
+                      a[t].inj_prev != a[0].inj_prev + (size_t) t * HC)) return false;
+        if (has_inj && a[t].inject_out != a[0].inject_out + (size_t) t * HC) return false;
+        if (want_q8 && a[t].q8_mixed != a[0].q8_mixed + (size_t) t * kQ8RowBytes) return false;
+        if (!want_q8 && a[t].q8_mixed != nullptr) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (g_wide_gr_scr[dev].xn_q8 == nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+            wide_gr_ensure_scratch(dev);
+    }
+    WideGrScratch& scr = g_wide_gr_scr[dev];
+    if (scr.xn_q8 == nullptr || scr.lo_q8 == nullptr || scr.u_buf == nullptr || scr.down_part == nullptr) return false;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    auto* xn_q8 = reinterpret_cast<WideGrQ81Block*>(scr.xn_q8);
+    auto* lo_q8 = reinterpret_cast<WideGrQ81Block*>(scr.lo_q8);
+    gr_wide_norm_q8_kernel<<<dim3(HC, (unsigned) n_tok), 256, 0, st>>>(
+        a[0].R, a[0].R_out, a[0].bo_prev, a[0].inj_prev, apply, a[0].w_norm, a[0].eps,
+        a[0].rs, xn_scratch, xn_q8);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+    gr_wide_down_q8_hip_kernel<<<dim3((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS), 64, 0, st>>>(
+        a[0].q8_down, xn_q8, scr.down_part, n_tok);
+    if (has_inj) {
+        gr_wide_inject_kernel<<<dim3(HC, (unsigned) n_tok), 256, 0, st>>>(
+            xn_scratch, a[0].q8_inject, a[0].w_inject, a[0].inject_out, n_tok);
+    }
+    gr_wide_silu_q8_kernel<<<(unsigned) n_tok, 256, 0, st>>>(a[0].lo, scr.down_part, n_tok, lo_q8);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+    gr_wide_up_q8_hip_kernel<<<dim3((unsigned) ((D + 63) / 64)), 256, 0, st>>>(
+        a[0].q8_up, lo_q8, scr.u_buf, n_tok);
+    gr_wide_mix_q8_kernel<<<dim3(N / 256, (unsigned) n_tok), 256, 0, st>>>(
+        xn_scratch, scr.u_buf, a[0].mixed, want_q8 ? reinterpret_cast<WideGrQ81Block*>(a[0].q8_mixed) : nullptr);
+    if (out_q8) *out_q8 = want_q8;
+    return true;
+#elif defined(__HIPCC__)
     (void) a; (void) n_tok; (void) xn_scratch; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
     return false;
 #else
@@ -8086,6 +8256,11 @@ int fused_gr_variant() {
 void fused_gr_check() {
 #if !defined(__HIPCC__)
     if (kFusedGrWideT > kFusedGrMaxT && dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) {
+        int _d = 0;
+        if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
+    }
+#elif defined(STRATA_HIP_GFX906)
+    if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled()) {
         int _d = 0;
         if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
     }
