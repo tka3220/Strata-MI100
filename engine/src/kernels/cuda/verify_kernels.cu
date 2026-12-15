@@ -588,7 +588,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
@@ -629,6 +629,22 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
         if (tid == 0) { dotk[j] = ((wk[0] + wk[1]) + wk[2]) + wk[3]; dotq[j] = ((wq[0] + wq[1]) + wq[2]) + wq[3]; }
         __syncthreads();
     }
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    // MI100: stream state without keeping s[32] live (~40 VGPRs -> 4 CTAs/CU instead of 128 VGPRs / 1 CTA/CU).
+    float kv0 = 0.0f, o0 = 0.0f;
+    float* base = grp.state[gi] + ((size_t)(rg * RPG) * hv + head) * S + col;
+    const size_t stride = (size_t)hv * S;
+    {
+        const float* p = base;
+#pragma unroll 4
+        for (int r = 0; r < RPG; ++r) {
+            const float sr = __ldg(p);
+            p += stride;
+            kv0 = fmaf(sr, curk[rg * RPG + r], kv0);
+            o0 = fmaf(sr, curq[rg * RPG + r], o0);
+        }
+    }
+#else
     float s[RPG], kv0 = 0.0f, o0 = 0.0f;
     float* base = grp.state[gi] + ((size_t)(rg * RPG) * hv + head) * S + col;
     const size_t stride = (size_t)hv * S;
@@ -638,6 +654,7 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
         kv0 = fmaf(s[r], curk[rg * RPG + r], kv0);
         o0 = fmaf(s[r], curq[rg * RPG + r], o0);
     }
+#endif
     rk[rg][col] = kv0; ro[rg][col] = o0;
     __syncthreads();
     if (tid == 0) {
@@ -674,12 +691,23 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
         __syncthreads();
         if (tid == 0) d->count = cnt + 1;
     } else {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+        float* p = base;
+#pragma unroll 4
+        for (int r = 0; r < RPG; ++r) {
+            float v = g * product * (*p);
+            for (int j = 0; j < cnt; ++j) v = fmaf((g * suffix[j]) * pk[j][rg * RPG + r], pd[j][col], v);
+            *p = fmaf(curk[rg * RPG + r], delta, v);
+            p += stride;
+        }
+#else
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
             float v = g * product * s[r];
             for (int j = 0; j < cnt; ++j) v = fmaf((g * suffix[j]) * pk[j][rg * RPG + r], pd[j][col], v);
             base[r * stride] = fmaf(curk[rg * RPG + r], delta, v);
         }
+#endif
         __syncthreads();
         if (tid == 0) d->count = 0;
     }
@@ -1980,7 +2008,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
@@ -2616,8 +2644,8 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
+#if defined(STRATA_Q4_OPT) && (!defined(__HIPCC__) || defined(STRATA_HIP_GFX906))
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA + MI100 w64 path.
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -2666,6 +2694,7 @@ __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTR
     return sel_eid;
 }
 
+#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const float* logits_, int32_t* ids_, float* weights_,
     const int32_t* res_, const uint8_t* cache_base,
@@ -2899,6 +2928,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
         tok[out_idx] = tid >> 3;
     }
 }
+#endif  // !__HIPCC__
 
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
@@ -2989,7 +3019,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
         b_pref = b_pack;
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int up = __shfl_up_sync(0xffffffffu, b_pref, d);
+            const int up = __shfl_up_sync(0xffffffffu, b_pref, d, 32);
             if (lane >= d) b_pref += up;
         }
         if (tid == 31) s_w0_tot = b_pref;
@@ -3035,7 +3065,9 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
 #endif
 }
 #endif  // STRATA_VERIFY_MAX_T >= 16
+#endif  // STRATA_Q4_OPT && (!__HIPCC__ || STRATA_HIP_GFX906)
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
@@ -4188,12 +4220,24 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     check("router_gemv_and_plan_256x8");
     return true;
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
+#elif defined(STRATA_Q4_OPT)   // HIP: w64 fused router+plan on MI100 (gfx908); other fused kernels CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
+#if defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
+bool route_and_plan_256x8_supported() { return true; }
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err) {
+    route_and_plan_256x8_w64_kernel<<<dim3(1), dim3(32, 16), 0, (cudaStream_t) stream>>>(
+        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+    check("route_and_plan_256x8_hip");
+}
+#else
 bool route_and_plan_256x8_supported() { return false; }
 void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
                           int32_t*, long long, void*, uint32_t*) {}
+#endif
 bool router_gemv_and_plan_256x8_enabled() { return false; }
 bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*, int64_t,
                                 int32_t*, float*, int, bool, const int32_t*, const uint8_t*, const unsigned long long*,

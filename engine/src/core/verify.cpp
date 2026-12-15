@@ -2661,7 +2661,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                     bool deferred = batch_gdn_deferred_on() && keep_rows;
                     for (int t = tb; deferred && t < te;) {
                         const int first = t;
@@ -3624,10 +3624,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
+#if defined(STRATA_HIP_GFX906)
+        const bool q4_rf_ok = (NE == 256 && K == 8);
+#else
+        const bool q4_rf_ok = strata::core::q4_router_fast(NE, K);
+#endif
         const bool route_native_multi = dec_batch && w_router != nullptr &&
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
                                         native_router_enabled() &&
-                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && q4_rf_ok));
 #endif
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
