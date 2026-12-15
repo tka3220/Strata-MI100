@@ -4997,6 +4997,29 @@ template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up) {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    if constexpr (TG == 12) {
+        static const int hip_gu_rpw = [] {
+            const char* v = std::getenv("STRATA_HIP_GU_RPW");
+            return (v && v[0]) ? std::atoi(v) : 2;
+        }();
+        if (hip_gu_rpw > 0 && !g_old_kernels && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
+            if (hip_gu_rpw == 1) {
+                const dim3 g1((unsigned) (2 * L.n_ff / GU_ROWS), grid.y);
+                s27_gu_kernel<12, true, 1, false><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            } else if (hip_gu_rpw == 4) {
+                const dim3 g4((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), grid.y);
+                s27_gu_kernel<12, true, 4, false><<<g4, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            } else {
+                const dim3 g2((unsigned) (2 * L.n_ff / (GU_ROWS * 2)), grid.y);
+                s27_gu_kernel<12, true, 2, false><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
+        }
+    }
+#endif
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
@@ -6819,6 +6842,67 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+template<int TD>
+__global__ void __launch_bounds__(256) hip_down_sub16_lds_kernel(
+        const unsigned long long* __restrict__ grp_ptr,
+        const int32_t* __restrict__ grp_start,
+        const int32_t* __restrict__ n_groups,
+        const int32_t* __restrict__ ent_dst,
+        const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+        float* __restrict__ out) {
+    using F = Fmt<TD>;
+    extern __shared__ int sh_raw[];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = threadIdx.x;
+    const int sub_row = tid >> 4;
+    const int t16 = tid & 15;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    const int n_items = nb * F::ipb;
+    const int nrow = (int) L.n_embd;
+    const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        __syncthreads();
+        {
+            const int* src = (const int*) (hq + (size_t) c0 * hb);
+            for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
+        }
+        __syncthreads();
+        for (int p = 0; p < 4; ++p) {
+            const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+            if (r >= nrow) break;
+            const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+            float s[LDS_NT];
+#pragma unroll
+            for (int j = 0; j < LDS_NT; ++j) s[j] = 0.0f;
+            for (int k = t16; k < n_items; k += 16) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                const auto rw = Split<TD>::template load<false>(w, kbx, iqs, nullptr);
+#pragma unroll
+                for (int j = 0; j < LDS_NT; ++j) {
+                    if (j < cn) {
+                        const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                        s[j] += Split<TD>::apply(rw, xk, iqs);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < LDS_NT; ++j) {
+                if (j < cn) {
+                    const float v = subwarp_sum<16>(s[j]);
+                    if (t16 == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+                }
+            }
+        }
+    }
+}
+#endif
+
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
@@ -8337,6 +8421,23 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
 #endif
         } else {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+        static const bool hip_down_sub16 = [] {
+            const char* v = std::getenv("STRATA_HIP_DOWN_SUB16");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        if (hip_down_sub16 && L.n_ff == 512 && L.n_embd == 2048 && L.tail_off == 0 && L.had_block == 0 &&
+            (L.d_type == 12
+#ifdef STRATA_Q6K_EXPERTS
+             || L.d_type == 14
+#endif
+             )) {
+            if (L.d_type == 12) hip_down_sub16_lds_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#ifdef STRATA_Q6K_EXPERTS
+            else hip_down_sub16_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+#endif
+        } else {
+#endif
         const int halo_sub512 = (strata::core::halo_q4_fast() || env_on("STRATA_DOWN_SUB16")) ? 1 : 0;
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
@@ -8366,6 +8467,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
             default: STRATA_DOWN_LDS_PDL(42); break;
         }
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+        }
+#endif
         }
 #undef STRATA_DOWN_LDS_PDL_512
 #undef STRATA_DOWN_LDS_PDL_H
