@@ -39,6 +39,10 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                           int n_in, int n_out, int T, void* stream);
 
+/// MI100 (gfx908) MFMA paired Q4_K MMVQ (y1 = w1*x, y2 = w2*x in one 2D-grid launch) for T in [6..16].
+bool dense_i8_tc_hip_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                               float* y1, float* y2, int n_in, int n_out, int T, void* stream);
+
 /// Verify policy for T<=8: FUSE override or nv8211 default, unless K512 is disabled.
 bool dense_i8_tc_q8_small_fuse_enabled();
 

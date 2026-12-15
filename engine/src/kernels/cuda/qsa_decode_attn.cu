@@ -1386,10 +1386,15 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     }
 #endif
 #if defined(STRATA_HIP_GFX906)
-    per_row = true;
+    static const bool query_swizzle_rows = [] {
+        const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
+    }();
+    if (query_swizzle_rows && !lane_cell_rows && kv_mode == 1 && query_swizzle_gfx906_device()) {
+        per_row = true;
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    use_pre75 = false;
+        use_pre75 = false;
 #endif
+    }
 #endif
     if (per_row) {
         for (int64_t r = 0; r < n_q; ++r)

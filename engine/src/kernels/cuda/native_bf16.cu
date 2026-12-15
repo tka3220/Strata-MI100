@@ -594,9 +594,21 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* x_, int64_t ldx,
 }
 #endif   // STRATA_Q4_OPT
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
+                                 float* y, int64_t ldy, int64_t n_in, int64_t n_out, int n_tok,
+                                 const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, cudaStream_t st);
+#endif
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    if (n_tok >= 6 && n_tok <= 16 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr) {
+        if (hip_bf16_mfma_launch(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, (cudaStream_t) stream))
+            return true;
+    }
+#endif
 #ifdef STRATA_Q4_OPT
     if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
@@ -1165,6 +1177,157 @@ static bool bf16_tc_dsm_ks_dispatch(int ks_req, const float* x, int64_t ldx, con
 }
 #endif
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+typedef float hip_bf16_f32x4 __attribute__((ext_vector_type(4)));
+
+template <int KS>
+__global__ void __launch_bounds__(256) bf16_gemm_mfma_hip_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
+    const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux) {
+#if defined(__gfx908__)
+    const int tid = (int) threadIdx.x;
+    const int n_mblocks = (n_out + 15) / 16;
+    if (w_aux != nullptr && (int) blockIdx.x == n_mblocks) {
+        if (blockIdx.y != 0) return;
+        const int wave = tid >> 6;
+        const int lane = tid & 63;
+        __shared__ float aux_red[4][16];
+        float a[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) a[t] = 0.0f;
+        const uint32_t* wa2 = reinterpret_cast<const uint32_t*>(w_aux);
+        for (int pair = tid; pair < n_in / 2; pair += 256) {
+            const uint32_t wp = wa2[pair];
+            const float w0 = f32_from_bf16((uint16_t) wp);
+            const float w1 = f32_from_bf16((uint16_t) (wp >> 16));
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                if (t < n_tok) {
+                    const float2 xv = *(reinterpret_cast<const float2*>(x + (size_t) t * ldx) + pair);
+                    a[t] = fmaf(w0, xv.x, a[t]);
+                    a[t] = fmaf(w1, xv.y, a[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            if (t < n_tok) {
+                float v = a[t];
+#pragma unroll
+                for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+                if (lane == 0) aux_red[wave][t] = v;
+            }
+        }
+        __syncthreads();
+        if (tid < n_tok) {
+            y_aux[(size_t) tid * ldy_aux] = aux_red[0][tid] + aux_red[1][tid] + aux_red[2][tid] + aux_red[3][tid];
+        }
+        return;
+    }
+
+    const int m0 = (int) blockIdx.x * 16;
+    const int ks = (int) blockIdx.y;
+    const int k_per_ks = n_in / KS;
+    const int k_start = ks * k_per_ks;
+    const int k_end = k_start + k_per_ks;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    const int idx = lane & 15;
+    const int kg = lane >> 4;
+    const int gr = tid >> 4;   // 0..15
+    const int gc = tid & 15;   // 0..15
+
+    __shared__ union {
+        struct {
+            alignas(16) float sx[16][64];
+            alignas(16) uint16_t sw[16][64];
+        } st;
+        alignas(16) float red[4][16][16];
+    } sm;
+
+    hip_bf16_f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int load_row = (m0 + gr < n_out) ? (m0 + gr) : 0;
+    const uint16_t* wrow = w + (size_t) load_row * n_in;
+
+    for (int k0 = k_start; k0 < k_end; k0 += 64) {
+        if (gr < n_tok) {
+            *reinterpret_cast<float4*>(&sm.st.sx[gr][gc * 4]) =
+                *reinterpret_cast<const float4*>(x + (size_t) gr * ldx + k0 + gc * 4);
+        }
+        *reinterpret_cast<uint2*>(&sm.st.sw[gr][gc * 4]) =
+            *reinterpret_cast<const uint2*>(wrow + k0 + gc * 4);
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int kk = wave * 16 + s * 4 + kg;
+            const float xv = (idx < n_tok) ? sm.st.sx[idx][kk] : 0.0f;
+            const float wv = f32_from_bf16(sm.st.sw[idx][kk]);
+            acc = __builtin_amdgcn_mfma_f32_16x16x4f32(xv, wv, acc, 0, 0, 0);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        sm.red[wave][idx][kg * 4 + r] = acc[r];
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const int row = m0 + idx;
+        if (row < n_out) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int tok = kg * 4 + r;
+                if (tok < n_tok) {
+                    const float sum = sm.red[0][idx][tok] + sm.red[1][idx][tok] +
+                                      sm.red[2][idx][tok] + sm.red[3][idx][tok];
+                    if constexpr (KS == 1) {
+                        y[(size_t) tok * ldy + row] = sum;
+                    } else {
+                        atomicAdd(&y[(size_t) tok * ldy + row], sum);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_out; (void) n_tok;
+    (void) w_aux; (void) y_aux; (void) ldy_aux;
+#endif
+}
+
+static bool hip_bf16_mfma_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HIP_MFMA_BF16");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+    }();
+    return env != 0;
+}
+
+static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
+                                 float* y, int64_t ldy, int64_t n_in, int64_t n_out, int n_tok,
+                                 const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, cudaStream_t st) {
+    if (!hip_bf16_mfma_enabled()) return false;
+    if (n_tok < 6 || n_tok > 16 || n_in < 64 || (n_in % 64) != 0 || (ldx & 3) != 0 || n_out < 16 ||
+        (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w) & 7u) != 0)
+        return false;
+    const unsigned gm = (unsigned) ((n_out + 15) / 16) + (w_aux != nullptr ? 1u : 0u);
+    if (n_out <= 512 && n_in >= 1024 && (n_in % 256) == 0) {
+        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_gemm_mfma_hip_kernel<4><<<dim3(gm, 4u), 256, 0, st>>>(
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+    } else {
+        bf16_gemm_mfma_hip_kernel<1><<<dim3(gm, 1u), 256, 0, st>>>(
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif  // __HIPCC__ && STRATA_HIP_GFX906
+
 static bool bf16_tc_enabled() {
 #if defined(__HIPCC__)
     return false;
@@ -1199,6 +1362,11 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    if (n_tok >= 6 && n_tok <= 16 &&
+        hip_bf16_mfma_launch(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, (cudaStream_t) stream))
+        return;
+#endif
 #if STRATA_VERIFY_MAX_T > 16
     if (n_tok > 16 && n_in >= 256 && n_out >= 64) {
         static const bool router_wide = [] {
