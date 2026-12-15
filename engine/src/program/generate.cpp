@@ -19525,7 +19525,8 @@ int main(int argc, char** argv) {
                         return false;
                     for (int64_t j = 0; j < from.qsa_alloc; ++j)
                         if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
+                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e,
+                                                                slot_copy_batchsync_env()))
                             return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                 }
