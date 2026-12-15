@@ -4650,9 +4650,15 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
         int off[GRP_NC];
         if constexpr (LX) {
             if (e > e0) __syncthreads();   // the previous chunk is done with s_x
-            for (int i = threadIdx.x; i < n * xb; i += 256) {
-                const int c = i / xb, j = i - c * xb;
-                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            if (n == 1) {
+                int* dst_i = reinterpret_cast<int*>(s_x);
+                const int* src_i = reinterpret_cast<const int*>(xq + (size_t) ent_tok[e] * xb);
+                for (int i = threadIdx.x; i < xb * 9; i += 256) dst_i[i] = src_i[i];
+            } else {
+                for (int i = threadIdx.x; i < n * xb; i += 256) {
+                    const int c = (xb == 64) ? (i >> 6) : (i / xb), j = i - c * xb;
+                    memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+                }
             }
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
@@ -4993,12 +4999,79 @@ bool sm86_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, c
     return true;
 }
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+template<int TG>
+__global__ void __launch_bounds__(256) hip_gu_sub16_kernel(
+        const unsigned long long* __restrict__ grp_ptr,
+        const int32_t* __restrict__ grp_start,
+        const int32_t* __restrict__ n_groups,
+        const int32_t* __restrict__ ent_tok,
+        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+        float* __restrict__ gate, float* __restrict__ up) {
+    using F = Fmt<TG>;
+    using S = S27<TG>;
+    __shared__ block_q8_1 s_x[GRP_NC * S26_XMAX];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    const int tid = threadIdx.x;
+    const int sub_row = tid >> 4;
+    const int t16 = tid & 15;
+    const int row = blockIdx.x * 16 + sub_row;
+    const bool live = row < 2 * L.n_ff;
+    const bool upq = row >= L.n_ff;
+    const int rr = upq ? row - (int) L.n_ff : row;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr = blob + (upq ? L.up_off : 0) + (size_t) rr * L.gu_row;
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int n_items = nb * F::ipb;
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        if (e > e0) __syncthreads();
+        if (n == 1) {
+            int* dst_i = reinterpret_cast<int*>(s_x);
+            const int* src_i = reinterpret_cast<const int*>(xq + (size_t) ent_tok[e] * xb);
+            for (int i = tid; i < xb * 9; i += 256) dst_i[i] = src_i[i];
+        } else {
+            for (int i = tid; i < n * xb; i += 256) {
+                const int c = (xb == 64) ? (i >> 6) : (i / xb), j = i - c * xb;
+                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            }
+        }
+        __syncthreads();
+        if (!live) continue;
+        float s[GRP_NC];
+#pragma unroll
+        for (int c = 0; c < GRP_NC; ++c) s[c] = 0.0f;
+        for (int k = t16; k < n_items; k += 16) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const auto w = S::load(wr, kbx, iqs);
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[c] += S::apply(w, s_x + c * S26_XMAX + kbx * (F::qk / 32), iqs);
+        }
+#pragma unroll
+        for (int c = 0; c < GRP_NC; ++c) {
+            if (c < n) {
+                const float v = subwarp_sum<16>(s[c]);
+                if (t16 == 0) (upq ? up : gate)[(size_t) (e + c) * L.n_ff + rr] = v;
+            }
+        }
+    }
+}
+#endif
+
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up) {
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
     if constexpr (TG == 12) {
+        static const bool hip_gu_sub16 = [] {
+            const char* v = std::getenv("STRATA_HIP_GU_SUB16");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
         static const int hip_gu_rpw = [] {
             const char* v = std::getenv("STRATA_HIP_GU_RPW");
             return (v && v[0]) ? std::atoi(v) : 1;
@@ -5007,6 +5080,11 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             const char* v = std::getenv("STRATA_HIP_GU_LX");
             return v == nullptr || v[0] == '\0' || v[0] != '0';
         }();
+        if (hip_gu_sub16 && !g_old_kernels && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
+            const dim3 gs((unsigned) (2 * L.n_ff / 16), grid.y);
+            hip_gu_sub16_kernel<12><<<gs, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
         if (hip_gu_rpw > 0 && !g_old_kernels && L.n_embd == 2048 && L.n_ff == 512 && L.had_block == 0 && L.tail_off == 0) {
             if (hip_gu_rpw == 1) {
                 const dim3 g1((unsigned) (2 * L.n_ff / GU_ROWS), grid.y);
