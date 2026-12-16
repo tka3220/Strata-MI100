@@ -3506,7 +3506,7 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
 // MI100 (gfx908) MFMA 16x16x16i8 single-pass Q4_K dense GEMM for T <= 16.
 // Double-buffered LDS (1 sync/super-block), vectorized uint4 weight loads, optional Split-K.
 template <int BM_TILES, bool SPLIT_K>
-__global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_kernel(
+__global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : 3) dense_i8_tc_hip_q4k_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if defined(__gfx908__)
@@ -3958,9 +3958,16 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
             const char* v = std::getenv("STRATA_HIP_Q4K_SB");
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
         }();
+        static const int q4k_bm = [] {
+            const char* v = std::getenv("STRATA_HIP_Q4K_BM");
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2;
+        }();
         if (ks > 1u) {
             (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
             dense_i8_tc_hip_q4k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else if ((q4k_bm == 2 && n_out >= 8192) || (q4k_bm >= 3 && n_out >= 4096)) {
+            const unsigned g2 = (unsigned) ((n_out + 31) / 32);
+            dense_i8_tc_hip_q4k_kernel<2, false><<<g2, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else if (n_out >= 8192 && q4k_sb >= 2) {
             const unsigned g2 = (unsigned) ((n_out + 31) / 32);
             dense_i8_tc_hip_q4k_sb_kernel<2, false><<<g2, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
