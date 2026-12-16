@@ -1271,12 +1271,15 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
                     if (sk_last) atomicExch(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 0u);
                 }
                 __syncthreads();
-                if (sk_last && lane16 == 0 && tok < n_tok) {
-                    float total = 0.0f;
-                    const volatile float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tok;
+                if (sk_last) {
+                    __threadfence();
+                    if (lane16 == 0 && tok < n_tok) {
+                        float total = 0.0f;
+                        const float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tok;
 #pragma unroll
-                    for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
-                    y_aux[(size_t) tok * (size_t) ldy_aux] = total;
+                        for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
+                        y_aux[(size_t) tok * (size_t) ldy_aux] = total;
+                    }
                 }
                 return;
             }
@@ -1357,12 +1360,15 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
                 if (sk_last) atomicExch(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 0u);
             }
             __syncthreads();
-            if (sk_last && tok < n_tok && m0 + r16 < n_out) {
-                float total = 0.0f;
-                const volatile float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tid;
+            if (sk_last) {
+                __threadfence();
+                if (tok < n_tok && m0 + r16 < n_out) {
+                    float total = 0.0f;
+                    const float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tid;
 #pragma unroll
-                for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
-                y[(size_t) tok * ldy + (m0 + r16)] = total;
+                    for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
+                    y[(size_t) tok * ldy + (m0 + r16)] = total;
+                }
             }
             return;
         }

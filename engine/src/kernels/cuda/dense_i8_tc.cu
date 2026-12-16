@@ -3185,11 +3185,14 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
                 if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
             }
             __syncthreads();
-            if (sk_last && tok < T && m0 + row < n_out) {
-                float total = 0.0f;
-                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
-                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
-                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            if (sk_last) {
+                __threadfence();
+                if (tok < T && m0 + row < n_out) {
+                    float total = 0.0f;
+                    const float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                    for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                    y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+                }
             }
             return;
         }
@@ -3718,11 +3721,14 @@ __global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : 3) dense_i8_tc_hip_q4
                 if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
             }
             __syncthreads();
-            if (sk_last && tok < T && m0 + row < n_out) {
-                float total = 0.0f;
-                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
-                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
-                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            if (sk_last) {
+                __threadfence();
+                if (tok < T && m0 + row < n_out) {
+                    float total = 0.0f;
+                    const float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                    for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                    y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+                }
             }
             return;
         }
@@ -3911,11 +3917,14 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_pair_kernel(
                 if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
             }
             __syncthreads();
-            if (sk_last && tok < T && m0 + row < n_out) {
-                float total = 0.0f;
-                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
-                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
-                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            if (sk_last) {
+                __threadfence();
+                if (tok < T && m0 + row < n_out) {
+                    float total = 0.0f;
+                    const float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                    for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                    y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+                }
             }
             return;
         }
