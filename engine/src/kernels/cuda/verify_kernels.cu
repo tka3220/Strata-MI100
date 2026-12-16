@@ -3039,49 +3039,67 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
 #endif  // !__HIPCC__
 
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
-__device__ __forceinline__ int32_t topk_256x8_wave64(const float* __restrict__ logits,
-                                                      int32_t* __restrict__ ids,
-                                                      float* __restrict__ weights) {
-    const int lane = (int) threadIdx.x;   // 0..63
-    const float4 v4 = *reinterpret_cast<const float4*>(logits + lane * 4);
-    float values[4] = {
-        __isnanf(v4.x) ? -3.402823466e+38f : v4.x,
-        __isnanf(v4.y) ? -3.402823466e+38f : v4.y,
-        __isnanf(v4.z) ? -3.402823466e+38f : v4.z,
-        __isnanf(v4.w) ? -3.402823466e+38f : v4.w
+// 32-lane sub-wave top-8 over 256 experts (2 float4s/lane, width=32 ds_swizzle shuffles, all 16 tokens in 1 pass).
+__device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ logits,
+                                                       int32_t* __restrict__ ids,
+                                                       float* __restrict__ weights) {
+    const int lane = (int) threadIdx.x;   // 0..31
+    const float4 v0 = *reinterpret_cast<const float4*>(logits + lane * 4);
+    const float4 v1 = *reinterpret_cast<const float4*>(logits + 128 + lane * 4);
+    float values[8] = {
+        __isnanf(v0.x) ? -3.402823466e+38f : v0.x,
+        __isnanf(v0.y) ? -3.402823466e+38f : v0.y,
+        __isnanf(v0.z) ? -3.402823466e+38f : v0.z,
+        __isnanf(v0.w) ? -3.402823466e+38f : v0.w,
+        __isnanf(v1.x) ? -3.402823466e+38f : v1.x,
+        __isnanf(v1.y) ? -3.402823466e+38f : v1.y,
+        __isnanf(v1.z) ? -3.402823466e+38f : v1.z,
+        __isnanf(v1.w) ? -3.402823466e+38f : v1.w
     };
-    const int base_id = lane * 4;
+    const int base0 = lane * 4;
+    const int base1 = 128 + lane * 4;
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
     int32_t sel_eid = -1;
 #pragma unroll
     for (int rank = 0; rank < 8; ++rank) {
         float best = values[0];
-        int expert = base_id;
+        int expert = base0;
+        if (values[1] > best) { best = values[1]; expert = base0 + 1; }
+        if (values[2] > best) { best = values[2]; expert = base0 + 2; }
+        if (values[3] > best) { best = values[3]; expert = base0 + 3; }
+        if (values[4] > best) { best = values[4]; expert = base1; }
+        if (values[5] > best) { best = values[5]; expert = base1 + 1; }
+        if (values[6] > best) { best = values[6]; expert = base1 + 2; }
+        if (values[7] > best) { best = values[7]; expert = base1 + 3; }
 #pragma unroll
-        for (int i = 1; i < 4; ++i) {
-            if (values[i] > best) { best = values[i]; expert = base_id + i; }
-        }
-#pragma unroll
-        for (int mask = 32; mask; mask >>= 1) {
-            const float other = __shfl_xor(best, mask, 64);
-            const int other_id = __shfl_xor(expert, mask, 64);
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor(best, mask, 32);
+            const int other_id = __shfl_xor(expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if (rank == 0) top0_logit = best;
-        if ((expert >> 2) == lane) {
+        if (((expert & 127) >> 2) == lane) {
+            const int hi = (expert >> 7) & 1;
             const int rem = expert & 3;
-            if (rem == 0) values[0] = -INFINITY;
-            else if (rem == 1) values[1] = -INFINITY;
-            else if (rem == 2) values[2] = -INFINITY;
-            else values[3] = -INFINITY;
+            if (hi == 0) {
+                if (rem == 0) values[0] = -INFINITY;
+                else if (rem == 1) values[1] = -INFINITY;
+                else if (rem == 2) values[2] = -INFINITY;
+                else values[3] = -INFINITY;
+            } else {
+                if (rem == 0) values[4] = -INFINITY;
+                else if (rem == 1) values[5] = -INFINITY;
+                else if (rem == 2) values[6] = -INFINITY;
+                else values[7] = -INFINITY;
+            }
         }
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
     const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
     float selected_sum = w_raw;
 #pragma unroll
-    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor(selected_sum, mask, 64);
+    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor(selected_sum, mask, 32);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
@@ -3103,15 +3121,15 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     __shared__ int32_t s_bin_ent_base[64];
     __shared__ int32_t s_err;
 
-    const int lane = (int) threadIdx.x;   // 0..63
-    const int warp = (int) threadIdx.y;   // 0..7
-    const int tid = warp * 64 + lane;     // 0..511
+    const int lane = (int) threadIdx.x;   // 0..31
+    const int warp = (int) threadIdx.y;   // 0..15
+    const int tid = warp * 32 + lane;     // 0..511
     if (tid < 256) s_cnt[tid] = 0;
     if (tid < 64) s_bin_cnt[tid] = 0;
     if (tid == 0) s_err = 0;
 
-    for (int tk = warp; tk < n_tok; tk += 8) {
-        const int32_t sel_eid = topk_256x8_wave64(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+    for (int tk = warp; tk < n_tok; tk += 16) {
+        const int32_t sel_eid = topk_256x8_hip_w32(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
         if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     }
     __syncthreads();
@@ -3162,7 +3180,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
 #pragma unroll
         for (int d = 1; d < 64; d <<= 1) {
             const int up = __shfl_up(b_pref, d, 64);
-            if (lane >= d) b_pref += up;
+            if (tid >= d) b_pref += up;
         }
         const int excl = b_pref - b_pack;
         s_bin_grp_base[tid] = excl & 0xffff;
@@ -4495,7 +4513,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
-    route_and_plan_256x8_hip_w64_kernel<<<dim3(1), dim3(64, 8), 0, (cudaStream_t) stream>>>(
+    route_and_plan_256x8_hip_w64_kernel<<<dim3(1), dim3(32, 16), 0, (cudaStream_t) stream>>>(
         logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     check("route_and_plan_256x8_hip");
 }
