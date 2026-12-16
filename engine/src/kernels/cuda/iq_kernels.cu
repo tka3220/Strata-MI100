@@ -5002,7 +5002,7 @@ bool sm86_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, c
 
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
 template<int TG>
-__global__ void __launch_bounds__(256) hip_gu_sub16_kernel(
+__global__ void __launch_bounds__(256, 5) hip_gu_sub16_kernel(
         const unsigned long long* __restrict__ grp_ptr,
         const int32_t* __restrict__ grp_start,
         const int32_t* __restrict__ n_groups,
@@ -5011,7 +5011,8 @@ __global__ void __launch_bounds__(256) hip_gu_sub16_kernel(
         float* __restrict__ gate, float* __restrict__ up) {
     using F = Fmt<TG>;
     using S = S27<TG>;
-    __shared__ block_q8_1 s_x[GRP_NC * S26_XMAX];
+    constexpr int XB = 64;
+    __shared__ block_q8_1 s_x[GRP_NC * XB];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -5025,20 +5026,15 @@ __global__ void __launch_bounds__(256) hip_gu_sub16_kernel(
     const int rr = upq ? row - (int) L.n_ff : row;
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const uint8_t* wr = blob + (upq ? L.up_off : 0) + (size_t) rr * L.gu_row;
-    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
+    const int nb = (int) (L.n_embd / F::qk);
     const int n_items = nb * F::ipb;
     for (int e = e0; e < e1; e += GRP_NC) {
         const int n = min(GRP_NC, e1 - e);
         if (e > e0) __syncthreads();
-        if (n == 1) {
-            int* dst_i = reinterpret_cast<int*>(s_x);
-            const int* src_i = reinterpret_cast<const int*>(xq + (size_t) ent_tok[e] * xb);
-            for (int i = tid; i < xb * 9; i += 256) dst_i[i] = src_i[i];
-        } else {
-            for (int i = tid; i < n * xb; i += 256) {
-                const int c = (xb == 64) ? (i >> 6) : (i / xb), j = i - c * xb;
-                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
-            }
+        for (int c = 0; c < n; ++c) {
+            int* dst_i = reinterpret_cast<int*>(s_x + c * XB);
+            const int* src_i = reinterpret_cast<const int*>(xq + (size_t) ent_tok[e + c] * XB);
+            for (int i = tid; i < XB * 9; i += 256) dst_i[i] = src_i[i];
         }
         __syncthreads();
         if (!live) continue;
@@ -5050,7 +5046,7 @@ __global__ void __launch_bounds__(256) hip_gu_sub16_kernel(
             const auto w = S::load(wr, kbx, iqs);
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c)
-                if (c < n) s[c] += S::apply(w, s_x + c * S26_XMAX + kbx * (F::qk / 32), iqs);
+                if (c < n) s[c] += S::apply(w, s_x + c * XB + kbx * (F::qk / 32), iqs);
         }
 #pragma unroll
         for (int c = 0; c < GRP_NC; ++c) {

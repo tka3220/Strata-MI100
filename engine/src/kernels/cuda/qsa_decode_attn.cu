@@ -428,8 +428,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
                                                                   float* part_m,
                                                                   float* part_l, int n_chunks, int cap,
                                                                   long long scratch_stride) {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    attn_chunk_body<KV_MODE, false, true, true>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+#else
     attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+#endif
 }
 
 #if !defined(__HIPCC__)

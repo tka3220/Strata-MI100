@@ -6725,13 +6725,7 @@ __global__ void __launch_bounds__(256) gr_wide_norm_inj_q8_hip_kernel(
         const float d = q8_1_finite(q81_div(amax, 127.0f));
         const int8_t q = q8_1_quant(v, d, amax);
         WideGrQ81Block& dst = xn_q8[(size_t) t * NB_D + (size_t) c * NB_N + b];
-        const uint32_t qb0 = (uint32_t) (uint8_t) q;
-        const uint32_t qb1 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 1);
-        const uint32_t qb2 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 2);
-        const uint32_t qb3 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 3);
-        if ((lane & 3) == 0) {
-            *reinterpret_cast<uint32_t*>(dst.qs + lane) = qb0 | (qb1 << 8) | (qb2 << 16) | (qb3 << 24);
-        }
+        dst.qs[lane] = q;
         if (lane == 0) dst.ds = q8_1_ds(d, sum);
 
         if (inj_part != nullptr) {
@@ -6739,12 +6733,8 @@ __global__ void __launch_bounds__(256) gr_wide_norm_inj_q8_hip_kernel(
 #pragma unroll
                 for (int row = 0; row < HC; ++row) {
                     const uint8_t* blk = q8_inj + ((size_t) row * NB_D + (size_t) c * NB_N + (size_t) b) * 34u;
-                    float dw = 0.0f;
-                    if (lane == 0) {
-                        const unsigned short dh = *reinterpret_cast<const unsigned short*>(blk);
-                        dw = __half2float(__ushort_as_half(dh));
-                    }
-                    dw = __shfl_sync(0xffffffffu, dw, 0);
+                    const unsigned short dh = (unsigned short) blk[0] | ((unsigned short) blk[1] << 8);
+                    const float dw = __half2float(__ushort_as_half(dh));
                     const int8_t wv = (int8_t) blk[2 + lane];
                     inj_acc[row] = fmaf(dw * (float) wv, v, inj_acc[row]);
                 }
