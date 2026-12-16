@@ -6725,7 +6725,13 @@ __global__ void __launch_bounds__(256) gr_wide_norm_inj_q8_hip_kernel(
         const float d = q8_1_finite(q81_div(amax, 127.0f));
         const int8_t q = q8_1_quant(v, d, amax);
         WideGrQ81Block& dst = xn_q8[(size_t) t * NB_D + (size_t) c * NB_N + b];
-        dst.qs[lane] = q;
+        const uint32_t qb0 = (uint32_t) (uint8_t) q;
+        const uint32_t qb1 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 1);
+        const uint32_t qb2 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 2);
+        const uint32_t qb3 = (uint32_t) (uint8_t) __shfl_xor_sync(0xffffffffu, (int) qb0, 3);
+        if ((lane & 3) == 0) {
+            *reinterpret_cast<uint32_t*>(dst.qs + lane) = qb0 | (qb1 << 8) | (qb2 << 16) | (qb3 << 24);
+        }
         if (lane == 0) dst.ds = q8_1_ds(d, sum);
 
         if (inj_part != nullptr) {
@@ -6733,8 +6739,12 @@ __global__ void __launch_bounds__(256) gr_wide_norm_inj_q8_hip_kernel(
 #pragma unroll
                 for (int row = 0; row < HC; ++row) {
                     const uint8_t* blk = q8_inj + ((size_t) row * NB_D + (size_t) c * NB_N + (size_t) b) * 34u;
-                    const unsigned short dh = (unsigned short) blk[0] | ((unsigned short) blk[1] << 8);
-                    const float dw = __half2float(__ushort_as_half(dh));
+                    float dw = 0.0f;
+                    if (lane == 0) {
+                        const unsigned short dh = *reinterpret_cast<const unsigned short*>(blk);
+                        dw = __half2float(__ushort_as_half(dh));
+                    }
+                    dw = __shfl_sync(0xffffffffu, dw, 0);
                     const int8_t wv = (int8_t) blk[2 + lane];
                     inj_acc[row] = fmaf(dw * (float) wv, v, inj_acc[row]);
                 }
@@ -6810,13 +6820,15 @@ __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
     const uint8_t* __restrict__ q8_down, const WideGrQ81Block* __restrict__ xn_q8,
     float* __restrict__ down_part, int n_tok) {
     constexpr int NB_D = D / 32;
-    constexpr int KB = NB_D / KS;             // 16 (KS=16) or 32 (KS=8)
     constexpr int KT = 8;                     // 8 Q8_0 blocks = 272 B = 17 uint4 per row (16B-aligned!)
+    constexpr int N_CHUNKS = NB_D / KT;       // 32
     constexpr int W_U32 = (KT * 34) / 4;      // 68
     constexpr int W_U4 = W_U32 / 4;           // 17
     constexpr int X_U4 = (KT * 36) / 16;      // 18
     const int ks = (int) blockIdx.y;
-    const int k0 = ks * KB;
+    const int k0 = ((N_CHUNKS * ks) / KS) * KT;
+    const int k1 = ((N_CHUNKS * (ks + 1)) / KS) * KT;
+    const int kb_len = k1 - k0;
     const int tid = (int) threadIdx.x;
     const int wave = tid >> 6;   // 0..3
     const int lane = tid & 63;
@@ -6838,7 +6850,7 @@ __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
     const int load_row = (row0 + gr < LR) ? (row0 + gr) : 0;
     const uint8_t* wrow_load = q8_down + (size_t) load_row * NB_D * 34u;
 
-    {
+    if (kb_len > 0) {
         if (gr < n_tok) {
             const uint4* xsrc = reinterpret_cast<const uint4*>(&xn_q8[(size_t) gr * NB_D + (size_t) k0]);
             uint4* xdst = reinterpret_cast<uint4*>(&sm.st[0].sx[gr][0]);
@@ -6853,10 +6865,9 @@ __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
     __syncthreads();
 
     int cur = 0;
-#pragma unroll
-    for (int jb0 = 0; jb0 < KB; jb0 += KT) {
+    for (int jb0 = 0; jb0 < kb_len; jb0 += KT) {
         const int nxt = cur ^ 1;
-        const bool has_next = (jb0 + KT < KB);
+        const bool has_next = (jb0 + KT < kb_len);
         uint4 xn0, xn1, wn0, wn1;
         if (has_next) {
             if (gr < n_tok) {
@@ -7862,10 +7873,12 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     auto* lo_q8 = reinterpret_cast<WideGrQ81Block*>(scr.lo_q8);
     static const int hip_down_ks = [] {
         const char* v = std::getenv("STRATA_HIP_GR_DOWN_KS");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 8;
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 7;
     }();
     const bool use_ks16 = (hip_down_ks >= 16) && ((D / 32) % 16 == 0) && (((D / 32) / 16) % 8 == 0);
-    const size_t dp_elems = (size_t) (use_ks16 ? 16 : kWideDownKS) * (size_t) n_tok * (size_t) LR;
+    const bool use_ks7 = (!use_ks16) && (hip_down_ks == 7);
+    const int active_ks = use_ks16 ? 16 : (use_ks7 ? 7 : kWideDownKS);
+    const size_t dp_elems = (size_t) active_ks * (size_t) n_tok * (size_t) LR;
     float* inj_part = has_inj ? (scr.down_part + dp_elems) : nullptr;
     gr_wide_norm_inj_q8_hip_kernel<<<dim3(HC, (unsigned) n_tok), 256, 0, st>>>(
         a[0].R, a[0].R_out, a[0].bo_prev, a[0].inj_prev, apply, a[0].w_norm, a[0].eps,
@@ -7875,6 +7888,11 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         gr_wide_down_q8_hip_kernel<16><<<dim3((unsigned) ((LR + 15) / 16), 16u), 256, 0, st>>>(
             a[0].q8_down, xn_q8, scr.down_part, n_tok);
         gr_wide_silu_inj_q8_hip_kernel<16><<<(unsigned) n_tok, 256, 0, st>>>(
+            a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+    } else if (use_ks7) {
+        gr_wide_down_q8_hip_kernel<7><<<dim3((unsigned) ((LR + 15) / 16), 7u), 256, 0, st>>>(
+            a[0].q8_down, xn_q8, scr.down_part, n_tok);
+        gr_wide_silu_inj_q8_hip_kernel<7><<<(unsigned) n_tok, 256, 0, st>>>(
             a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
     } else {
         gr_wide_down_q8_hip_kernel<kWideDownKS><<<dim3((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS), 256, 0, st>>>(
