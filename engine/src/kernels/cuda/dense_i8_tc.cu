@@ -3366,7 +3366,7 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
 
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[16 * 256];
+            alignas(16) int8_t xq[16 * 260];
             alignas(16) float dx[16 * 8];
             alignas(16) float xs[16 * 8];
             alignas(16) uint8_t w[BM * 144];
@@ -3390,17 +3390,20 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
             const int blk_lin = pass * 64 + g4;
             const int t_idx = blk_lin >> 3;
             const int b_idx = blk_lin & 7;
+            uint32_t* xdst = reinterpret_cast<uint32_t*>(sm.st.xq + t_idx * 260 + b_idx * 32 + lane4 * 8);
             if (t_idx < T) {
                 const Q81Block* bp = xq + (size_t) t_idx * nb32 + sb_idx * 8 + b_idx;
-                *reinterpret_cast<uint2*>(sm.st.xq + blk_lin * 32 + lane4 * 8) =
-                    *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                const uint2 qv = *reinterpret_cast<const uint2*>(bp->qs + lane4 * 8);
+                xdst[0] = qv.x;
+                xdst[1] = qv.y;
                 if (lane4 == 0) {
                     const half2 ds = bp->ds;
                     sm.st.dx[blk_lin] = __low2float(ds);
                     sm.st.xs[blk_lin] = __high2float(ds);
                 }
             } else {
-                *reinterpret_cast<uint2*>(sm.st.xq + blk_lin * 32 + lane4 * 8) = make_uint2(0u, 0u);
+                xdst[0] = 0u;
+                xdst[1] = 0u;
                 if (lane4 == 0) {
                     sm.st.dx[blk_lin] = 0.0f;
                     sm.st.xs[blk_lin] = 0.0f;
@@ -3442,8 +3445,8 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
 #pragma unroll
         for (int hi = 0; hi < 2; ++hi) {
             const int b = 2 * j + hi;
-            const int32_t x0 = *reinterpret_cast<const int32_t*>(sm.st.xq + (idx * 8 + b) * 32 + kg * 4);
-            const int32_t x1 = *reinterpret_cast<const int32_t*>(sm.st.xq + (idx * 8 + b) * 32 + 16 + kg * 4);
+            const int32_t x0 = *reinterpret_cast<const int32_t*>(sm.st.xq + idx * 260 + b * 32 + kg * 4);
+            const int32_t x1 = *reinterpret_cast<const int32_t*>(sm.st.xq + idx * 260 + b * 32 + 16 + kg * 4);
             float dx_v[4], xs_v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -3910,10 +3913,21 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
     const int n_sb = n_in >> 8;
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    static const bool ks_wf = [] {
+        const char* v = std::getenv("STRATA_HIP_DENSE_KS_WF");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
     unsigned ks = 1u;
-    if (grid <= 64u && n_sb >= 8) ks = 8u;
-    else if (grid <= 128u && n_sb >= 4) ks = 4u;
-    else if (grid <= 192u && n_sb >= 2) ks = 2u;
+    if (ks_wf) {
+        if (grid <= 60u && n_sb >= 8) ks = 8u;
+        else if (grid <= 120u && n_sb >= 4) ks = 4u;
+        else if (grid <= 160u && n_sb >= 3) ks = 3u;
+        else if (grid <= 192u && n_sb >= 2) ks = 2u;
+    } else {
+        if (grid <= 64u && n_sb >= 8) ks = 8u;
+        else if (grid <= 128u && n_sb >= 4) ks = 4u;
+        else if (grid <= 192u && n_sb >= 2) ks = 2u;
+    }
 
     if (ggml_type == kTypeQ6_K) {
         static const int q6k_sb = [] {
@@ -3947,7 +3961,7 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
         if (ks > 1u) {
             (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
             dense_i8_tc_hip_q4k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
-        } else if (n_out >= 4096 && q4k_sb >= 2) {
+        } else if (n_out >= 8192 && q4k_sb >= 2) {
             const unsigned g2 = (unsigned) ((n_out + 31) / 32);
             dense_i8_tc_hip_q4k_sb_kernel<2, false><<<g2, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
