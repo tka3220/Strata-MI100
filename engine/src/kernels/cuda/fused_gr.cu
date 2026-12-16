@@ -6819,12 +6819,16 @@ __global__ void __launch_bounds__(256) gr_wide_silu_inj_q8_hip_kernel(
     }
 }
 
+__device__ int g_hip_gr_down_cnt[32];
+
 // Single-pass Q8_0 x Q8_1 wide HC matmuls for gfx908 (T = 9..16) using MI100 MFMA v_mfma_i32_16x16x16i8:
 // Double-buffered LDS + VGPR-prefetched next tile (overlaps HBM2 loads with MFMA compute).
-template <int KS>
+template <int KS, bool FUSE_SILU = false>
 __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
     const uint8_t* __restrict__ q8_down, const WideGrQ81Block* __restrict__ xn_q8,
-    float* __restrict__ down_part, int n_tok) {
+    float* __restrict__ down_part, int n_tok,
+    float* __restrict__ lo_base = nullptr, WideGrQ81Block* __restrict__ lo_q8 = nullptr,
+    const float* __restrict__ inj_part = nullptr, float* __restrict__ inject_out = nullptr) {
     constexpr int NB_D = D / 32;
     constexpr int KT = 8;                     // 8 Q8_0 blocks = 272 B = 17 uint4 per row (16B-aligned!)
     constexpr int N_CHUNKS = NB_D / KT;       // 32
@@ -6945,6 +6949,56 @@ __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
                     down_part[((size_t) ks * (size_t) n_tok + (size_t) tok) * LR + row] = sum;
                 }
             }
+        }
+        if constexpr (FUSE_SILU) __threadfence();
+    }
+    if constexpr (FUSE_SILU) {
+        __syncthreads();
+        __shared__ int is_last;
+        const int blk = (int) blockIdx.x >> 1;
+        if (tid == 0) {
+            const int prev = atomicAdd(&g_hip_gr_down_cnt[blk], 1);
+            if (prev == 2 * KS - 1) {
+                atomicExch(&g_hip_gr_down_cnt[blk], 0);
+                is_last = 1;
+            } else {
+                is_last = 0;
+            }
+        }
+        __syncthreads();
+        if (!is_last) return;
+        __threadfence();
+
+        if (blk == 0 && inj_part != nullptr && tid < n_tok * HC) {
+            const int t = tid / HC;
+            const int h = tid - t * HC;
+            float tot = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) tot += inj_part[((size_t) t * HC + (size_t) c) * HC + h];
+            inject_out[(size_t) t * HC + h] = tot;
+        }
+        constexpr int NB_LR = LR / 32;
+        const int w32 = tid >> 5;
+        const int l32 = tid & 31;
+        const int idx_lr = blk * 32 + l32;
+        for (int t = w32; t < n_tok; t += 8) {
+            float raw = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; ++k)
+                raw += down_part[((size_t) k * (size_t) n_tok + (size_t) t) * LR + idx_lr];
+            const float x = raw / (float) HC;
+            const float v = x / (1.0f + __expf(-x));
+            lo_base[(size_t) t * LR + idx_lr] = v;
+            float amax = fabsf(v), sum = v;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(v, d, amax);
+            WideGrQ81Block& dst = lo_q8[(size_t) t * NB_LR + blk];
+            dst.qs[l32] = q;
+            if (l32 == 0) dst.ds = q8_1_ds(d, sum);
         }
     }
 }
@@ -7904,21 +7958,40 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
             a[0].rs, xn_scratch, xn_q8, a[0].q8_inject, a[0].w_inject, inj_part);
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+    static const bool hip_down_fuse = [] {
+        const char* v = std::getenv("STRATA_HIP_GR_DOWN_FUSE");
+        return (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+    }();
     if (use_ks16) {
-        gr_wide_down_q8_hip_kernel<16><<<dim3((unsigned) ((LR + 15) / 16), 16u), 256, 0, st>>>(
-            a[0].q8_down, xn_q8, scr.down_part, n_tok);
-        gr_wide_silu_inj_q8_hip_kernel<16><<<(unsigned) n_tok, 256, 0, st>>>(
-            a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        if (hip_down_fuse && (LR / 32) <= 32) {
+            gr_wide_down_q8_hip_kernel<16, true><<<dim3((unsigned) ((LR + 15) / 16), 16u), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok, a[0].lo, lo_q8, inj_part, a[0].inject_out);
+        } else {
+            gr_wide_down_q8_hip_kernel<16, false><<<dim3((unsigned) ((LR + 15) / 16), 16u), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok);
+            gr_wide_silu_inj_q8_hip_kernel<16><<<(unsigned) n_tok, 256, 0, st>>>(
+                a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        }
     } else if (use_ks7) {
-        gr_wide_down_q8_hip_kernel<7><<<dim3((unsigned) ((LR + 15) / 16), 7u), 256, 0, st>>>(
-            a[0].q8_down, xn_q8, scr.down_part, n_tok);
-        gr_wide_silu_inj_q8_hip_kernel<7><<<(unsigned) n_tok, 256, 0, st>>>(
-            a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        if (hip_down_fuse && (LR / 32) <= 32) {
+            gr_wide_down_q8_hip_kernel<7, true><<<dim3((unsigned) ((LR + 15) / 16), 7u), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok, a[0].lo, lo_q8, inj_part, a[0].inject_out);
+        } else {
+            gr_wide_down_q8_hip_kernel<7, false><<<dim3((unsigned) ((LR + 15) / 16), 7u), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok);
+            gr_wide_silu_inj_q8_hip_kernel<7><<<(unsigned) n_tok, 256, 0, st>>>(
+                a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        }
     } else {
-        gr_wide_down_q8_hip_kernel<kWideDownKS><<<dim3((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS), 256, 0, st>>>(
-            a[0].q8_down, xn_q8, scr.down_part, n_tok);
-        gr_wide_silu_inj_q8_hip_kernel<kWideDownKS><<<(unsigned) n_tok, 256, 0, st>>>(
-            a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        if (hip_down_fuse && (LR / 32) <= 32) {
+            gr_wide_down_q8_hip_kernel<kWideDownKS, true><<<dim3((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok, a[0].lo, lo_q8, inj_part, a[0].inject_out);
+        } else {
+            gr_wide_down_q8_hip_kernel<kWideDownKS, false><<<dim3((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS), 256, 0, st>>>(
+                a[0].q8_down, xn_q8, scr.down_part, n_tok);
+            gr_wide_silu_inj_q8_hip_kernel<kWideDownKS><<<(unsigned) n_tok, 256, 0, st>>>(
+                a[0].lo, scr.down_part, n_tok, lo_q8, inj_part, a[0].inject_out);
+        }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
     gr_wide_up_q8_hip_kernel<<<dim3((unsigned) ((D + 31) / 32)), 256, 0, st>>>(
