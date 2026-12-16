@@ -243,6 +243,107 @@ __global__ void __launch_bounds__(64) gdn_ab_tiled8_kernel(const float* __restri
                           gate + (size_t) t0 * h_v, beta + (size_t) t0 * h_v, n, h_v, nt, fast);
 }
 
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, 4) gdn_ab_hip_kburst_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T) {
+    constexpr int BM = 4;
+    constexpr int BN = 2;
+    constexpr int K_CHUNKS = 4;
+    __shared__ float4 sX[K_CHUNKS][BN][2][32];   // 8 KiB static LDS
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 6;   // 0..3 (1 output row per wave64)
+    const int lane = tid & 63;   // 0..63
+    const int r0 = (int) blockIdx.x * BM;
+    const int t0 = (int) blockIdx.y * BN;
+    const int total_rows = 2 * h_v;
+    const int row = r0 + warp;
+    const bool valid_row = row < total_rows;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? (row - h_v) : row;
+    const uint2* const w_ptr = valid_row
+        ? reinterpret_cast<const uint2*>((is_beta ? wb : wa) + (size_t) r * (size_t) n)
+        : nullptr;
+
+    const int n_chunks = n >> 8;
+    const int lane_b = (lane >> 1) ^ (((lane & 1) << 2));
+    float acc[BN];
+#pragma unroll
+    for (int it = 0; it < BN; ++it) acc[it] = 0.0f;
+
+    for (int j0 = 0; j0 < n_chunks; j0 += K_CHUNKS) {
+        const int kc = min(K_CHUNKS, n_chunks - j0);
+        const int tot_f4 = kc * BN * 64;
+        for (int idx = tid; idx < tot_f4; idx += 256) {
+            const int f4 = idx & 63;
+            const int rem = idx >> 6;
+            const int bt = rem & (BN - 1);
+            const int c = rem >> 1;
+            const int tg = t0 + bt;
+            const size_t k0 = (size_t) (j0 + c) << 8;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (tg < T) {
+                v = *reinterpret_cast<const float4*>(x + (size_t) tg * (size_t) n + k0 + f4 * 4);
+            }
+            sX[c][bt][f4 & 1][(f4 >> 1) ^ ((f4 & 1) << 2)] = v;
+        }
+        uint2 wbuf[K_CHUNKS];
+#pragma unroll
+        for (int c = 0; c < K_CHUNKS; ++c) {
+            if (c < kc && w_ptr != nullptr) {
+                wbuf[c] = w_ptr[((size_t) (j0 + c) << 6) + (size_t) lane];
+            } else {
+                wbuf[c] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c = 0; c < K_CHUNKS; ++c) {
+            if (c >= kc) break;
+            const uint2 wv = wbuf[c];
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const int half_sel = lane & 1;
+#pragma unroll
+            for (int it = 0; it < BN; ++it) {
+                const float4 xv = sX[c][it][half_sel][lane_b];
+                float a = acc[it];
+                a = fmaf(w0, xv.x, a);
+                a = fmaf(w1, xv.y, a);
+                a = fmaf(w2, xv.z, a);
+                a = fmaf(w3, xv.w, a);
+                acc[it] = a;
+            }
+        }
+        if (j0 + K_CHUNKS < n_chunks) __syncthreads();
+    }
+
+    if (!valid_row) return;
+    const float dt_r = is_beta ? 0.0f : dt[r];
+    const float sa_r = is_beta ? 0.0f : ssm_a[r];
+#pragma unroll
+    for (int it = 0; it < BN; ++it) {
+        const int tg = t0 + it;
+        if (tg >= T) break;
+        float a = acc[it];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+        if (lane == 0) {
+            if (is_beta) {
+                beta[(size_t) tg * (size_t) h_v + r] = 1.0f / (1.0f + __expf(-a));
+            } else {
+                const float v = a + dt_r;
+                const float sp = v > 20.0f ? v : log1pf(__expf(v));
+                gate[(size_t) tg * (size_t) h_v + r] = sp * sa_r;
+            }
+        }
+    }
+}
+#endif
+
 // Wide K-burst GDN alpha/beta kernel (T = 9..64, n % 256 == 0): stages 8*256=2048 floats of X per sync across 4 tokens
 // (bank-conflict-free xor-4 float4 SMEM, 100% coalesced global loads) and prefetches 8 BF16 uint4 weight chunks per warp
 // in parallel before __syncthreads() (1 barrier total for n=2048). Preserves exact lane-order fmaf chain and warp
@@ -1982,10 +2083,17 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     if (n_tok > 8) {
         if ((n_embd & 255) == 0) {
+#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+            const dim3 grid((unsigned) ((2 * h_v + 3) / 4), (unsigned) ((n_tok + 1) / 2));
+            gdn_ab_hip_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+                x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+            check("gdn_ab_hip_kburst");
+#else
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
             gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
                 x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
             check("gdn_ab_wide_kburst");
+#endif
             return;
         }
         const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
@@ -2962,7 +3070,11 @@ __device__ __forceinline__ int32_t topk_256x8_wave64(const float* __restrict__ l
         }
         if (rank == 0) top0_logit = best;
         if ((expert >> 2) == lane) {
-            values[expert & 3] = -INFINITY;
+            const int rem = expert & 3;
+            if (rem == 0) values[0] = -INFINITY;
+            else if (rem == 1) values[1] = -INFINITY;
+            else if (rem == 2) values[2] = -INFINITY;
+            else values[3] = -INFINITY;
         }
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
