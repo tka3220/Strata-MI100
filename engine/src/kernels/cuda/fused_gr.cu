@@ -6616,6 +6616,26 @@ __global__ void __launch_bounds__(256) gr_wide_silu_q8_kernel(
     }
 }
 
+__device__ __forceinline__ void hip_q8_reduce32(float& amax, float& sum) {
+#if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0xb1, 0xf, 0xf, true)));
+    sum  += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sum),  0xb1, 0xf, 0xf, true));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0x4e, 0xf, 0xf, true)));
+    sum  += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sum),  0x4e, 0xf, 0xf, true));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x101f)));
+    sum  += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum),  0x101f));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x201f)));
+    sum  += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum),  0x201f));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x401f)));
+    sum  += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum),  0x401f));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#endif
+}
+
 __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
     const float* __restrict__ xn_base, const float* __restrict__ u_base,
     float* __restrict__ mixed_base, WideGrQ81Block* __restrict__ q8_mixed_base) {
@@ -6639,10 +6659,7 @@ __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
     mixed_base[(size_t) t * N + col] = m;
     if (q8_mixed_base != nullptr) {
         float amax = fabsf(m), sum = m;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        hip_q8_reduce32(amax, sum);
         const float d = q8_1_finite(q81_div(amax, 127.0f));
         const int8_t q = q8_1_quant(m, d, amax);
         WideGrQ81Block& dst = q8_mixed_base[(size_t) t * NB_N + b];
@@ -6734,10 +6751,7 @@ __global__ void __launch_bounds__(NT) gr_wide_norm_inj_q8_hip_kernel(
         const float v = s_xnp[idx] * r;
         xnp[idx] = v;
         float amax = fabsf(v), sum = v;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        hip_q8_reduce32(amax, sum);
         const float d = q8_1_finite(q81_div(amax, 127.0f));
         const int8_t q = q8_1_quant(v, d, amax);
         WideGrQ81Block& dst = xn_q8[(size_t) t * NB_D + (size_t) c * NB_N + b];
@@ -6990,10 +7004,7 @@ __global__ void __launch_bounds__(256, 3) gr_wide_down_q8_hip_kernel(
             const float v = x / (1.0f + __expf(-x));
             lo_base[(size_t) t * LR + idx_lr] = v;
             float amax = fabsf(v), sum = v;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            hip_q8_reduce32(amax, sum);
             const float d = q8_1_finite(q81_div(amax, 127.0f));
             const int8_t q = q8_1_quant(v, d, amax);
             WideGrQ81Block& dst = lo_q8[(size_t) t * NB_LR + blk];
