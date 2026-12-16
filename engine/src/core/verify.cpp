@@ -80,6 +80,15 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
+#if defined(STRATA_HIP_GFX906)
+namespace strata::kernels {
+void gdn_step_norm_groups_deferred_q8(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
+        const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream,
+        void* xq);
+void native_qsa_gate_apply_q8(const float* attn, const float* q_full, float* output, void* xq,
+                              int n_head, int head_dim, void* stream);
+}  // namespace strata::kernels
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
 #include "strata/kernels/dense_i8_tc.hpp"
 #endif
@@ -2683,6 +2692,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             dg.first[dg.n] = t;
                             dg.ntok[dg.n++] = 1;
                         }
+#if defined(STRATA_HIP_GFX906)
+                        if (g_qfuse() && tb == 0) {
+                            strata::kernels::gdn_step_norm_groups_deferred_q8(dg, hb, (int) C, gate, beta, z_,
+                                (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs, (void*) xq_);
+                            gdn_q_done = true;
+                        } else
+#endif
                         strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
                             (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
                     } else {
@@ -2773,6 +2789,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
+#if defined(STRATA_HIP_GFX906)
+                    if (native_qsa_enabled() && native_rope_enabled() && native_norm_rope_usable(cols, (int) s.n_rot)) {
+                        native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
+                                                 rope_scaling(), pos, sx);
+                        return;
+                    }
+#endif
                     if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, sx);
                     else rms_norm_weighted(data, (const float*) norm->data, rows, cols, EPS, sx);
                     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, sx);
@@ -3524,6 +3547,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 13, grp);
                 if (!qsa_gated_q8_done) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+#if defined(STRATA_HIP_GFX906)
+                    if (qb && (HD % 32 == 0)) {
+                        float* gate_out = nullptr;
+#ifdef STRATA_WITH_LOOP
+                        if (has_qsa_l) gate_out = attn32_ + tb * NH * HD;
+#endif
+                        strata::kernels::native_qsa_gate_apply_q8(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                                                  gate_out, (void*) xq_, (int) (n * NH), (int) HD, cs);
+                        qsa_gated_q8_done = true;
+                        il_ready = false;
+                    } else
+#endif
                     if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                                   (int) (n * NH), (int) HD, cs);
                     else
@@ -3843,7 +3878,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
             const bool sh_reuse_q8 =
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_HIP_GFX906)
+                q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
+                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
                 q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&

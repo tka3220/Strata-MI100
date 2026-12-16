@@ -569,6 +569,24 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
 // S26 (STRATA_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
 // native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum)).
 struct GdnQ81 { half2 ds; int8_t qs[32]; };
+#if defined(__HIP_DEVICE_COMPILE__)
+__device__ __forceinline__ float gdn_hip_sum32(float v) {
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101f));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201f));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401f));
+    return v;
+}
+__device__ __forceinline__ float gdn_hip_max32(float v) {
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101f)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201f)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401f)));
+    return v;
+}
+#endif
 __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t idx, float xi) {
     // no contraction: xi is a product here, and fma(a, b, shfl) would round the first sum unlike the separate
     // quantizer, which reads xi from memory (S26 harness: ds.sum differed by 1 ulp without this)
@@ -576,10 +594,15 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 #pragma clang fp contract(off)
 #endif
     float amax = fabsf(xi), sum = xi;
+#if defined(__HIP_DEVICE_COMPILE__)
+    amax = gdn_hip_max32(amax);
+    sum = gdn_hip_sum32(sum);
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#endif
     const float d = q8_1_finite(q81_div(amax, 127.0f));   // #606: as native_quantize_q8_1_kernel - finite blocks bit for bit (#3948: and its division)
     const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
@@ -692,13 +715,15 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 #if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
+template <bool Q = false>
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
 __global__ __maxnreg__(96)
 #else
 __global__ __launch_bounds__(S * RG)
 #endif
 void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
-        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv) {
+        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv,
+        GdnQ81* __restrict__ xq) {
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
     asm volatile (".pragma \"enable_smem_spilling\";");
 #endif
@@ -727,12 +752,20 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
     }
     if (rg == 0) {
         float kq = curk[col] * curq[col];
+#if defined(__HIP_DEVICE_COMPILE__)
+        kq = gdn_hip_sum32(kq);
+#else
         for (int o = 16; o; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+#endif
         if ((col & 31) == 0) wkq[col >> 5] = kq;
     }
     for (int j = rg; j < cnt; j += RG) {
         float a = pk[j][col] * curk[col], b = pk[j][col] * curq[col];
+#if defined(__HIP_DEVICE_COMPILE__)
+        a = gdn_hip_sum32(a); b = gdn_hip_sum32(b);
+#else
         for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+#endif
         if ((col & 31) == 0) { wk[j][col >> 5] = a; wq[j][col >> 5] = b; }
     }
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
@@ -779,14 +812,21 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
         const float kq = ((wkq[0] + wkq[1]) + wkq[2]) + wkq[3];
         oc = fmaf(kq, delta, g * out) * rsqrtf((float)S);
         float ss = oc * oc;
+#if defined(__HIP_DEVICE_COMPILE__)
+        ss = gdn_hip_sum32(ss);
+#else
         for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+#endif
         if ((col & 31) == 0) wsum[col >> 5] = ss;
     }
     __syncthreads();
     if (rg == 0) {
         const float scale = rsqrtf((wsum[0] + wsum[1] + wsum[2] + wsum[3]) / (float)S + eps);
         const float zz = z[(size_t)row * S * hv + head * S + col];
-        y[(size_t)row * S * hv + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+        const size_t yidx = (size_t)row * S * hv + head * S + col;
+        y[yidx] = yv;
+        if constexpr (Q) gdn_q8_1_store(xq, yidx, yv);
     }
     if (cnt + 1 < kGdnDeferredR) {
         if (rg == 0) { d->k[cnt][col] = curk[col]; d->delta[cnt][col] = delta; if (col == 0) d->g[cnt] = g; }
@@ -2128,8 +2168,23 @@ void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float*
             std::fprintf(stderr, "gdn_step_norm_groups_deferred: invalid group %d\n", i); std::abort();
         }
     }
-    gdn_deferred_kernel<<<dim3((unsigned)hv, (unsigned)groups.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(groups, h, C, gate, beta, z, gamma, eps, y, hk, hv);
+    gdn_deferred_kernel<false><<<dim3((unsigned)hv, (unsigned)groups.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(groups, h, C, gate, beta, z, gamma, eps, y, hk, hv, nullptr);
     check("gdn_step_norm_groups_deferred");
+}
+void gdn_step_norm_groups_deferred_q8(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
+        const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream,
+        void* xq) {
+    if (groups.n < 1 || groups.n > (int)kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || !xq || hk < 1 || hv < 1 || !stream) {
+        std::fprintf(stderr, "gdn_step_norm_groups_deferred_q8: invalid arguments\n"); std::abort();
+    }
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.state[i] || !groups.deferred[i] || groups.ntok[i] != 1 || groups.first[i] < 0) {
+            std::fprintf(stderr, "gdn_step_norm_groups_deferred_q8: invalid group %d\n", i); std::abort();
+        }
+    }
+    gdn_deferred_kernel<true><<<dim3((unsigned)hv, (unsigned)groups.n), dim3(S, RG), 0, (cudaStream_t)stream>>>(
+        groups, h, C, gate, beta, z, gamma, eps, y, hk, hv, static_cast<GdnQ81*>(xq));
+    check("gdn_step_norm_groups_deferred_q8");
 }
 
 void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* stream) {

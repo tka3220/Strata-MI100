@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -100,6 +101,47 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
 }
+struct QsaQ81 { half2 ds; int8_t qs[32]; };
+__global__ void gate_q8(const float* __restrict__ attn, const float* __restrict__ q_full,
+                        float* __restrict__ output, QsaQ81* __restrict__ xq,
+                        int n_head, int head_dim) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = std::size_t(n_head) * head_dim;
+    const bool valid = i < total;
+    float yv = 0.0f;
+    if (valid) {
+        const std::size_t head = i / head_dim, channel = i % head_dim;
+        const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+        yv = attn[i] * (1.0f / (1.0f + __expf(-raw)));
+        if (output != nullptr) output[i] = yv;
+    }
+    float amax = fabsf(yv), sum = yv;
+#if defined(__HIP_DEVICE_COMPILE__)
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0xb1, 0xf, 0xf, true)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(amax), 0x4e, 0xf, 0xf, true)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x101f)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x201f)));
+    amax = fmaxf(amax, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(amax), 0x401f)));
+    sum += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sum), 0xb1, 0xf, 0xf, true));
+    sum += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sum), 0x4e, 0xf, 0xf, true));
+    sum += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum), 0x101f));
+    sum += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum), 0x201f));
+    sum += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(sum), 0x401f));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+#endif
+    if (valid) {
+        const float d = isfinite(amax) ? (amax / 127.0f) : 0.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = (d > 0.0f) ? __float2int_rn(yv * inv) : 0;
+        if (q > 127) q = 127; else if (q < -127) q = -127;
+        xq[i >> 5].qs[i & 31] = static_cast<int8_t>(q);
+        if ((i & 31) == 0) xq[i >> 5].ds = __floats2half2_rn(d, isfinite(sum) ? sum : 0.0f);
+    }
+}
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
@@ -162,6 +204,15 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    check_launch();
+}
+void native_qsa_gate_apply_q8(const float* attn, const float* q_full, float* output, void* xq,
+                              int n_head, int head_dim, void* stream) {
+    const auto count = elements(head_dim, n_head);
+    if (!attn || !q_full || !xq || !stream || (head_dim % 32) != 0)
+        throw std::invalid_argument("native_qsa_gate_apply_q8: invalid arguments");
+    gate_q8<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, output, static_cast<QsaQ81*>(xq), n_head, head_dim);
     check_launch();
 }
 } // namespace strata::kernels

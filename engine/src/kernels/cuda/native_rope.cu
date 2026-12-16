@@ -86,16 +86,32 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
     const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
     __shared__ float sums[32];
+#if defined(__HIP_DEVICE_COMPILE__)
+    partial += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(partial), 0xb1, 0xf, 0xf, true));
+    partial += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(partial), 0x4e, 0xf, 0xf, true));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x101f));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x201f));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x401f));
+#else
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
         partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+#endif
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    partial += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(partial), 0xb1, 0xf, 0xf, true));
+    partial += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(partial), 0x4e, 0xf, 0xf, true));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x101f));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x201f));
+    partial += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(partial), 0x401f));
+#else
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
         partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
+#endif
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
     if (tid >= n_rot && tid < n_cols) {
@@ -182,7 +198,7 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
         return v != nullptr && v[0] != '\0' && v[0] != '0';
 #else
