@@ -3936,7 +3936,7 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
         }();
         static const int q6k_lm_bm = [] {
             const char* v = std::getenv("STRATA_HIP_Q6K_LM_BM");
-            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2;
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 4;
         }();
         if (ks > 1u) {
             (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);

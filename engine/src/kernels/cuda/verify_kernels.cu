@@ -703,9 +703,9 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
     asm volatile (".pragma \"enable_smem_spilling\";");
 #endif
     __shared__ float pk[kGdnDeferredR - 1][S], pd[kGdnDeferredR - 1][S], pg[kGdnDeferredR - 1];
-    __shared__ float curk[S], curq[S], dotk[kGdnDeferredR - 1], dotq[kGdnDeferredR - 1];
+    __shared__ float curk[S], curq[S];
     __shared__ float suffix[kGdnDeferredR - 1], product_shared;
-    __shared__ float rk[RG][S], ro[RG][S], wk[4], wq[4], wsum[4];
+    __shared__ float rk[RG][S], ro[RG][S], wk[kGdnDeferredR - 1][4], wq[kGdnDeferredR - 1][4], wkq[4], wsum[4];
     const int col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
     const int gi = blockIdx.y, head = blockIdx.x, row = grp.first[gi], qk = S * hk;
     GdnDeferredHead* d = grp.deferred[gi] + head;
@@ -720,15 +720,20 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
     }
     if (tid < cnt) pg[tid] = d->g[tid];
     __syncthreads();
-    for (int j = 0; j < cnt; ++j) {
-        if (rg == 0) {
-            float a = pk[j][col] * curk[col], b = pk[j][col] * curq[col];
-            for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
-            if ((col & 31) == 0) { wk[col >> 5] = a; wq[col >> 5] = b; }
-        }
-        __syncthreads();
-        if (tid == 0) { dotk[j] = ((wk[0] + wk[1]) + wk[2]) + wk[3]; dotq[j] = ((wq[0] + wq[1]) + wq[2]) + wq[3]; }
-        __syncthreads();
+    if (tid == 0) {
+        float p = 1.0f;
+        for (int j = cnt - 1; j >= 0; --j) { suffix[j] = p; p *= pg[j]; }
+        product_shared = p;
+    }
+    if (rg == 0) {
+        float kq = curk[col] * curq[col];
+        for (int o = 16; o; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+        if ((col & 31) == 0) wkq[col >> 5] = kq;
+    }
+    for (int j = rg; j < cnt; j += RG) {
+        float a = pk[j][col] * curk[col], b = pk[j][col] * curq[col];
+        for (int o = 16; o; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o); b += __shfl_xor_sync(0xffffffffu, b, o); }
+        if ((col & 31) == 0) { wk[j][col >> 5] = a; wq[j][col >> 5] = b; }
     }
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
     // MI100: stream state without keeping s[32] live (~40 VGPRs -> 4 CTAs/CU instead of 128 VGPRs / 1 CTA/CU).
@@ -758,29 +763,25 @@ void gdn_deferred_kernel(GdnDeferredGroups grp, const float* h, int C,
 #endif
     rk[rg][col] = kv0; ro[rg][col] = o0;
     __syncthreads();
-    if (tid == 0) {
-        float p = 1.0f;
-        for (int j = cnt - 1; j >= 0; --j) { suffix[j] = p; p *= pg[j]; }
-        product_shared = p;
-    }
-    __syncthreads();
     const float product = product_shared;
     float kv = product * (((rk[0][col] + rk[1][col]) + rk[2][col]) + rk[3][col]);
     float out = product * (((ro[0][col] + ro[1][col]) + ro[2][col]) + ro[3][col]);
-    for (int j = 0; j < cnt; ++j) { kv = fmaf(suffix[j] * dotk[j], pd[j][col], kv); out = fmaf(suffix[j] * dotq[j], pd[j][col], out); }
+    for (int j = 0; j < cnt; ++j) {
+        const float dk = ((wk[j][0] + wk[j][1]) + wk[j][2]) + wk[j][3];
+        const float dq = ((wq[j][0] + wq[j][1]) + wq[j][2]) + wq[j][3];
+        kv = fmaf(suffix[j] * dk, pd[j][col], kv);
+        out = fmaf(suffix[j] * dq, pd[j][col], out);
+    }
     const float g = __expf(gate[(size_t)row * hv + head]);
     const float delta = (ht[2 * qk + head * S + col] - g * kv) * beta[(size_t)row * hv + head];
+    float oc = 0.0f;
     if (rg == 0) {
-        float kq = curk[col] * curq[col];
-        for (int o = 16; o; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
-        if ((col & 31) == 0) wk[col >> 5] = kq;
+        const float kq = ((wkq[0] + wkq[1]) + wkq[2]) + wkq[3];
+        oc = fmaf(kq, delta, g * out) * rsqrtf((float)S);
+        float ss = oc * oc;
+        for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if ((col & 31) == 0) wsum[col >> 5] = ss;
     }
-    __syncthreads();
-    const float kq = ((wk[0] + wk[1]) + wk[2]) + wk[3];
-    float oc = fmaf(kq, delta, g * out) * rsqrtf((float)S);
-    float ss = rg == 0 ? oc * oc : 0.0f;
-    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-    if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = ss;
     __syncthreads();
     if (rg == 0) {
         const float scale = rsqrtf((wsum[0] + wsum[1] + wsum[2] + wsum[3]) / (float)S + eps);

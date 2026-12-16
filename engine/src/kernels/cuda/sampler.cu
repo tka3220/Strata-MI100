@@ -275,6 +275,81 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     __trap();
 #endif
 }
+#else
+constexpr int kHipAmCtas = 8;
+constexpr int kHipAmMaxTokens = 64;
+static __device__ float g_hip_am_val[kHipAmMaxTokens * kHipAmCtas];
+static __device__ int g_hip_am_idx[kHipAmMaxTokens * kHipAmCtas];
+
+__global__ void __launch_bounds__(256) sampler_greedy_hip_part_kernel(
+        const float* __restrict__ logits, int n_vocab) {
+    const int rank = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const float* l = logits + (size_t) t * (size_t) n_vocab;
+    const int chunk = (n_vocab + kHipAmCtas - 1) / kHipAmCtas;
+    const int v0 = rank * chunk;
+    const int v1 = (v0 + chunk < n_vocab) ? (v0 + chunk) : n_vocab;
+
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    if (((uintptr_t)(l + v0) & 15u) == 0u) {
+        const int n4 = (v1 - v0) >> 2;
+        const float4* l4 = reinterpret_cast<const float4*>(l + v0);
+        for (int i = tid; i < n4; i += 256) {
+            const float4 q = l4[i];
+            const int base = v0 + (i << 2);
+            if (q.x > bv) { bv = q.x; best = base; }
+            if (q.y > bv) { bv = q.y; best = base + 1; }
+            if (q.z > bv) { bv = q.z; best = base + 2; }
+            if (q.w > bv) { bv = q.w; best = base + 3; }
+        }
+        for (int i = v0 + (n4 << 2) + tid; i < v1; i += 256) {
+            const float s = l[i];
+            if (s > bv) { bv = s; best = i; }
+        }
+    } else {
+        for (int v = v0 + tid; v < v1; v += 256) {
+            const float s = l[v];
+            if (s > bv) { bv = s; best = v; }
+        }
+    }
+
+    for (int off = 32; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 64);
+        const int oi = __shfl_down(best, off, 64);
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+    __shared__ float sv[4];
+    __shared__ int si[4];
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    if (lane == 0) { sv[wave] = bv; si[wave] = best; }
+    __syncthreads();
+    if (tid == 0) {
+        float wv = sv[0];
+        int wi = si[0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            if (sv[w] > wv || (sv[w] == wv && si[w] < wi)) { wv = sv[w]; wi = si[w]; }
+        }
+        g_hip_am_val[t * kHipAmCtas + rank] = wv;
+        g_hip_am_idx[t * kHipAmCtas + rank] = wi;
+    }
+}
+
+__global__ void __launch_bounds__(64) sampler_greedy_hip_merge_kernel(int n_vocab, int* __restrict__ out) {
+    const int t = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    float bv = (lane < kHipAmCtas) ? g_hip_am_val[t * kHipAmCtas + lane] : __int_as_float(0xff800000);
+    int best = (lane < kHipAmCtas) ? g_hip_am_idx[t * kHipAmCtas + lane] : n_vocab;
+    for (int off = 4; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 64);
+        const int oi = __shfl_down(best, off, 64);
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+    if (lane == 0) out[t] = (best < n_vocab) ? best : 0;
+}
 #endif  // !__HIPCC__
 
 /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
@@ -1325,8 +1400,12 @@ int2* split_scratch(void* stream, size_t entries) {
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
 #if defined(__HIPCC__)
-    (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
-    return false;
+    if (n_tokens <= 0 || n_vocab <= 0) return true;
+    if (n_tokens > kHipAmMaxTokens || n_vocab < 4096) return false;
+    sampler_greedy_hip_part_kernel<<<dim3(kHipAmCtas, (unsigned) n_tokens), 256, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab);
+    sampler_greedy_hip_merge_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(n_vocab, out);
+    return cudaGetLastError() == cudaSuccess;
 #else
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
