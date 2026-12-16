@@ -1184,11 +1184,36 @@ static bool bf16_tc_dsm_ks_dispatch(int ks_req, const float* x, int64_t ldx, con
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
 typedef float hip_bf16_f32x4 __attribute__((ext_vector_type(4)));
 
+constexpr int kHipBf16SkStreams = 4;
+constexpr int kHipBf16SkMaxCtas = 256;
+constexpr int kHipBf16SkMaxTiles = 64;
+__device__ float g_hip_bf16_sk_partials[kHipBf16SkStreams][kHipBf16SkMaxCtas * 256];
+__device__ unsigned int g_hip_bf16_sk_cnt[kHipBf16SkStreams][kHipBf16SkMaxTiles];
+
+static int hip_bf16_sk_stream_slot(cudaStream_t s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_HIP_BF16_SK_L2");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    if (!enabled) return -1;
+    static cudaStream_t slots[kHipBf16SkStreams] = {};
+    static int n_slots = 0;
+    for (int i = 0; i < n_slots; ++i) {
+        if (slots[i] == s) return i;
+    }
+    if (n_slots < kHipBf16SkStreams) {
+        slots[n_slots] = s;
+        return n_slots++;
+    }
+    return -1;
+}
+
 template <int KS>
 __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
     const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
     float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
-    const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux) {
+    const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux,
+    int sk_slot = -1) {
 #if defined(__gfx908__)
     const int tid = (int) threadIdx.x;
     const int n_mblocks = (n_out + 15) / 16;
@@ -1230,12 +1255,37 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
         if (tok < n_tok) {
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 16);
-            if (lane16 == 0) {
-                if constexpr (KS == 1) {
-                    y_aux[(size_t) tok * (size_t) ldy_aux] = sum;
-                } else {
-                    atomicAdd(&y_aux[(size_t) tok * (size_t) ldy_aux], sum);
+        }
+        if constexpr (KS > 1) {
+            if (sk_slot >= 0) {
+                const unsigned tile_id = blockIdx.x;
+                if (lane16 == 0 && tok < n_tok) {
+                    g_hip_bf16_sk_partials[sk_slot][((size_t) tile_id * KS + (unsigned) ks) * 256u + (unsigned) tok] = sum;
                 }
+                __threadfence();
+                __syncthreads();
+                __shared__ unsigned sk_last;
+                if (tid == 0) {
+                    const unsigned prev = atomicAdd(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 1u);
+                    sk_last = (prev == (unsigned) (KS - 1)) ? 1u : 0u;
+                    if (sk_last) atomicExch(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 0u);
+                }
+                __syncthreads();
+                if (sk_last && lane16 == 0 && tok < n_tok) {
+                    float total = 0.0f;
+                    const volatile float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tok;
+#pragma unroll
+                    for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
+                    y_aux[(size_t) tok * (size_t) ldy_aux] = total;
+                }
+                return;
+            }
+        }
+        if (tok < n_tok && lane16 == 0) {
+            if constexpr (KS == 1) {
+                y_aux[(size_t) tok * (size_t) ldy_aux] = sum;
+            } else {
+                atomicAdd(&y_aux[(size_t) tok * (size_t) ldy_aux], sum);
             }
         }
         return;
@@ -1290,6 +1340,34 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
     }
     __syncthreads();
 
+    if constexpr (KS > 1) {
+        if (sk_slot >= 0) {
+            const int r16 = tid & 15;
+            const int tok = tid >> 4;
+            const float sum = sm.red[0][r16][tok] + sm.red[1][r16][tok] +
+                              sm.red[2][r16][tok] + sm.red[3][r16][tok];
+            const unsigned tile_id = blockIdx.x;
+            g_hip_bf16_sk_partials[sk_slot][((size_t) tile_id * KS + (unsigned) ks) * 256u + (unsigned) tid] = sum;
+            __threadfence();
+            __syncthreads();
+            __shared__ unsigned sk_last;
+            if (tid == 0) {
+                const unsigned prev = atomicAdd(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 1u);
+                sk_last = (prev == (unsigned) (KS - 1)) ? 1u : 0u;
+                if (sk_last) atomicExch(&g_hip_bf16_sk_cnt[sk_slot][tile_id], 0u);
+            }
+            __syncthreads();
+            if (sk_last && tok < n_tok && m0 + r16 < n_out) {
+                float total = 0.0f;
+                const volatile float* pb = g_hip_bf16_sk_partials[sk_slot] + (size_t) tile_id * KS * 256u + (unsigned) tid;
+#pragma unroll
+                for (int k = 0; k < KS; ++k) total += pb[(size_t) k * 256u];
+                y[(size_t) tok * ldy + (m0 + r16)] = total;
+            }
+            return;
+        }
+    }
+
     if (wave == 0) {
         const int row = m0 + idx;
         if (row < n_out) {
@@ -1310,7 +1388,7 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
     }
 #else
     (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_out; (void) n_tok;
-    (void) w_aux; (void) y_aux; (void) ldy_aux;
+    (void) w_aux; (void) y_aux; (void) ldy_aux; (void) sk_slot;
 #endif
 }
 
@@ -1334,26 +1412,43 @@ static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
         const char* v = std::getenv("STRATA_HIP_BF16_KS7");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
+    auto get_sk = [&](unsigned ks_n) -> int {
+        return (gm <= (unsigned) kHipBf16SkMaxTiles && gm * ks_n <= (unsigned) kHipBf16SkMaxCtas)
+                   ? hip_bf16_sk_stream_slot(st)
+                   : -1;
+    };
     if (ks_fit120 && gm <= 17u && n_in >= 1024) {
-        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        const int sk_slot = get_sk(7u);
+        if (sk_slot < 0) {
+            const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+            bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        }
         bf16_gemm_mfma_hip_kernel<7><<<dim3(gm, 7u), 256, 0, st>>>(
-            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux, sk_slot);
     } else if (ks_fit120 && gm <= 40u && n_in >= 1024) {
-        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        const int sk_slot = get_sk(3u);
+        if (sk_slot < 0) {
+            const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+            bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        }
         bf16_gemm_mfma_hip_kernel<3><<<dim3(gm, 3u), 256, 0, st>>>(
-            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux, sk_slot);
     } else if (n_out <= 256 && n_in >= 1024 && (n_in % 512) == 0) {
-        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        const int sk_slot = get_sk(8u);
+        if (sk_slot < 0) {
+            const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+            bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        }
         bf16_gemm_mfma_hip_kernel<8><<<dim3(gm, 8u), 256, 0, st>>>(
-            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux, sk_slot);
     } else if (n_out <= 512 && n_in >= 1024 && (n_in % 256) == 0) {
-        const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        const int sk_slot = get_sk(4u);
+        if (sk_slot < 0) {
+            const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
+            bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
+        }
         bf16_gemm_mfma_hip_kernel<4><<<dim3(gm, 4u), 256, 0, st>>>(
-            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
+            x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux, sk_slot);
     } else {
         bf16_gemm_mfma_hip_kernel<1><<<dim3(gm, 1u), 256, 0, st>>>(
             x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
