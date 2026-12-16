@@ -1789,6 +1789,8 @@ struct Prefill::Impl {
     uint8_t* i8_big_d = nullptr;             // all-resident single-launch i8 record (up to 512 experts, 8 KiB)
     uint8_t* i8_big_h = nullptr;             // pinned host ring (64 x 8 KiB) for async upload without layer races
     uint64_t i8_big_seq = 0;
+    uint8_t* i8_grp_d = nullptr;             // STRATA_I8_GPU_GROUP: per-layer expert pointer tables + group ids (n_layers x 4 KiB + 8 KiB)
+    uint8_t* i8_grp_h = nullptr;             // its pinned host copy (n_layers x 4 KiB); not shared with the i8_big ring (different sizes)
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -2012,6 +2014,8 @@ void Prefill::release() {
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
     if (impl_->i8_big_d) cudaFree(impl_->i8_big_d);
     if (impl_->i8_big_h) cudaFreeHost(impl_->i8_big_h);
+    if (impl_->i8_grp_d) cudaFree(impl_->i8_grp_d);
+    if (impl_->i8_grp_h) cudaFreeHost(impl_->i8_grp_h);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -6734,18 +6738,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const size_t kLayerStride = 4096;
                         const size_t kLayersBytes = (size_t) m.g->n_layers * kLayerStride;
                         const size_t kBigDevBytes = kLayersBytes + 8192;
-                        if (m.i8_big_d == nullptr) (void) cudaMalloc((void**) &m.i8_big_d, kBigDevBytes);
-                        if (m.i8_big_h == nullptr) {
-                            if (cudaHostAlloc((void**) &m.i8_big_h, kLayersBytes, cudaHostAllocDefault) == cudaSuccess) {
-                                std::memset(m.i8_big_h, 0, kLayersBytes);
+                        if (m.i8_grp_d == nullptr) (void) cudaMalloc((void**) &m.i8_grp_d, kBigDevBytes);
+                        if (m.i8_grp_h == nullptr) {
+                            if (cudaHostAlloc((void**) &m.i8_grp_h, kLayersBytes, cudaHostAllocDefault) == cudaSuccess) {
+                                std::memset(m.i8_grp_h, 0, kLayersBytes);
                             }
                         }
-                        if (m.i8_big_d == nullptr || m.i8_big_h == nullptr) {
+                        if (m.i8_grp_d == nullptr || m.i8_grp_h == nullptr) {
                             err = "prefill: int8 gpu-group: no memory for expert table";
                             return false;
                         }
-                        uint64_t* blobs_h = (uint64_t*) (m.i8_big_h + (size_t) l * kLayerStride);
-                        uint8_t*  blobs_d = m.i8_big_d + (size_t) l * kLayerStride;
+                        uint64_t* blobs_h = (uint64_t*) (m.i8_grp_h + (size_t) l * kLayerStride);
+                        uint8_t*  blobs_d = m.i8_grp_d + (size_t) l * kLayerStride;
                         const int32_t* lr = m.host_res + (size_t) l * (size_t) ne;
                         bool blobs_dirty = false;
                         for (int e = 0; e < ne; ++e) {
@@ -6761,9 +6765,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                         }
-                        int32_t* d_starts = (int32_t*) (m.i8_big_d + kLayersBytes);
-                        int32_t* d_ne     = (int32_t*) (m.i8_big_d + kLayersBytes + 2064);
-                        int32_t* d_cursor = (int32_t*) (m.i8_big_d + kLayersBytes + 2080);
+                        int32_t* d_starts = (int32_t*) (m.i8_grp_d + kLayersBytes);
+                        int32_t* d_ne     = (int32_t*) (m.i8_grp_d + kLayersBytes + 2064);
+                        int32_t* d_cursor = (int32_t*) (m.i8_grp_d + kLayersBytes + 2080);
                         pt.mark(kPfGather, cs);
                         strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.fr_xq, m.cs);
                         strata::kernels::native_expert_i8_group_ids(m.ids, T * K, (int) K, ne, d_starts, d_ne, d_cursor,
