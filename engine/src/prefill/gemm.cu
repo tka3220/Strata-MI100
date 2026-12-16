@@ -1187,7 +1187,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             const int64_t n = std::min(rows, N - r0);
             const unsigned nb = (unsigned) std::min<int64_t>(1024, (n * K + 255) / 256);
             bf16_to_f16_rows<<<nb, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
-            f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
+            if (f16_io_) f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
+            else         f16(X, scratch_, Y + r0, T, n, K, ldy, 0.0f);
         }
         return;
     }
