@@ -823,8 +823,12 @@ __global__ void __launch_bounds__(128) bf16_gemm_tc_kernel(
 #endif
 }
 
-__global__ void bf16_zero_rows_kernel(float* __restrict__ y, int64_t ldy, int n_out, int n_tok) {
+__global__ void bf16_zero_rows_kernel(float* __restrict__ y, int64_t ldy, int n_out, int n_tok,
+                                      float* __restrict__ y_aux = nullptr, int64_t ldy_aux = 0) {
     const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (y_aux != nullptr && idx < n_tok) {
+        y_aux[(size_t) idx * (size_t) ldy_aux] = 0.0f;
+    }
     if (idx >= n_tok * n_out) return;
     const int t = idx / n_out;
     const int c = idx - t * n_out;
@@ -1188,49 +1192,56 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
 #if defined(__gfx908__)
     const int tid = (int) threadIdx.x;
     const int n_mblocks = (n_out + 15) / 16;
+    const int ks = (int) blockIdx.y;
+    const int n_k64 = n_in >> 6;
+    const int k_start = ((n_k64 * ks) / KS) * 64;
+    const int k_end = ((n_k64 * (ks + 1)) / KS) * 64;
+
+    __shared__ union {
+        struct {
+            alignas(16) float sx[16][66];
+            alignas(16) uint16_t sw[16][68];
+        } st[2];
+        alignas(16) float red[4][16][16];
+        alignas(16) float sw_aux[256];
+    } sm;
+
     if (w_aux != nullptr && (int) blockIdx.x == n_mblocks) {
-        if (blockIdx.y != 0) return;
-        const int wave = tid >> 6;
-        const int lane = tid & 63;
-        __shared__ float aux_red[4][16];
-        float a[16];
-#pragma unroll
-        for (int t = 0; t < 16; ++t) a[t] = 0.0f;
-        const uint32_t* wa2 = reinterpret_cast<const uint32_t*>(w_aux);
-        for (int pair = tid; pair < n_in / 2; pair += 256) {
-            const uint32_t wp = wa2[pair];
-            const float w0 = f32_from_bf16((uint16_t) wp);
-            const float w1 = f32_from_bf16((uint16_t) (wp >> 16));
-#pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                if (t < n_tok) {
-                    const float2 xv = *(reinterpret_cast<const float2*>(x + (size_t) t * ldx) + pair);
-                    a[t] = fmaf(w0, xv.x, a[t]);
-                    a[t] = fmaf(w1, xv.y, a[t]);
+        const int tok = tid >> 4;     // 0..15
+        const int lane16 = tid & 15;  // 0..15
+        float sum = 0.0f;
+        for (int k0 = k_start; k0 < k_end; k0 += 256) {
+            const int n_rem = (k_end - k0 < 256) ? (k_end - k0) : 256;
+            if (tid < n_rem) sm.sw_aux[tid] = f32_from_bf16(w_aux[k0 + tid]);
+            __syncthreads();
+            if (tok < n_tok) {
+                const float* xt = x + (size_t) tok * (size_t) ldx + k0;
+                for (int k = lane16 * 4; k < n_rem; k += 64) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xt + k);
+                    const float4 wv = *reinterpret_cast<const float4*>(&sm.sw_aux[k]);
+                    sum = fmaf(wv.x, xv.x, sum);
+                    sum = fmaf(wv.y, xv.y, sum);
+                    sum = fmaf(wv.z, xv.z, sum);
+                    sum = fmaf(wv.w, xv.w, sum);
                 }
             }
+            __syncthreads();
         }
+        if (tok < n_tok) {
 #pragma unroll
-        for (int t = 0; t < 16; ++t) {
-            if (t < n_tok) {
-                float v = a[t];
-#pragma unroll
-                for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
-                if (lane == 0) aux_red[wave][t] = v;
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 16);
+            if (lane16 == 0) {
+                if constexpr (KS == 1) {
+                    y_aux[(size_t) tok * (size_t) ldy_aux] = sum;
+                } else {
+                    atomicAdd(&y_aux[(size_t) tok * (size_t) ldy_aux], sum);
+                }
             }
-        }
-        __syncthreads();
-        if (tid < n_tok) {
-            y_aux[(size_t) tid * ldy_aux] = aux_red[0][tid] + aux_red[1][tid] + aux_red[2][tid] + aux_red[3][tid];
         }
         return;
     }
 
     const int m0 = (int) blockIdx.x * 16;
-    const int ks = (int) blockIdx.y;
-    const int n_k64 = n_in >> 6;
-    const int k_start = ((n_k64 * ks) / KS) * 64;
-    const int k_end = ((n_k64 * (ks + 1)) / KS) * 64;
     const int wave = tid >> 6;
     const int lane = tid & 63;
     const int idx = lane & 15;
@@ -1238,22 +1249,15 @@ __global__ void __launch_bounds__(256, 4) bf16_gemm_mfma_hip_kernel(
     const int gr = tid >> 4;   // 0..15
     const int gc = tid & 15;   // 0..15
 
-    __shared__ union {
-        struct {
-            alignas(16) float sx[16][64];
-            alignas(16) uint16_t sw[16][64];
-        } st[2];
-        alignas(16) float red[4][16][16];
-    } sm;
-
     hip_bf16_f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
     const int load_row = (m0 + gr < n_out) ? (m0 + gr) : 0;
     const uint16_t* wrow = w + (size_t) load_row * n_in;
 
     auto load_tile = [&](int buf, int k0) {
         if (gr < n_tok) {
-            *reinterpret_cast<float4*>(&sm.st[buf].sx[gr][gc * 4]) =
-                *reinterpret_cast<const float4*>(x + (size_t) gr * ldx + k0 + gc * 4);
+            const float4 xv = *reinterpret_cast<const float4*>(x + (size_t) gr * ldx + k0 + gc * 4);
+            *reinterpret_cast<float2*>(&sm.st[buf].sx[gr][gc * 4]) = make_float2(xv.x, xv.y);
+            *reinterpret_cast<float2*>(&sm.st[buf].sx[gr][gc * 4 + 2]) = make_float2(xv.z, xv.w);
         }
         *reinterpret_cast<uint2*>(&sm.st[buf].sw[gr][gc * 4]) =
             *reinterpret_cast<const uint2*>(wrow + k0 + gc * 4);
@@ -1332,22 +1336,22 @@ static bool hip_bf16_mfma_launch(const float* x, int64_t ldx, const uint16_t* w,
     }();
     if (ks_fit120 && gm <= 17u && n_in >= 1024) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
         bf16_gemm_mfma_hip_kernel<7><<<dim3(gm, 7u), 256, 0, st>>>(
             x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
     } else if (ks_fit120 && gm <= 40u && n_in >= 1024) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
         bf16_gemm_mfma_hip_kernel<3><<<dim3(gm, 3u), 256, 0, st>>>(
             x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
     } else if (n_out <= 256 && n_in >= 1024 && (n_in % 512) == 0) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
         bf16_gemm_mfma_hip_kernel<8><<<dim3(gm, 8u), 256, 0, st>>>(
             x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
     } else if (n_out <= 512 && n_in >= 1024 && (n_in % 256) == 0) {
         const unsigned z_blocks = (unsigned) ((n_tok * (int) n_out + 255) / 256);
-        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok);
+        bf16_zero_rows_kernel<<<z_blocks, 256, 0, st>>>(y, ldy, (int) n_out, n_tok, y_aux, ldy_aux);
         bf16_gemm_mfma_hip_kernel<4><<<dim3(gm, 4u), 256, 0, st>>>(
             x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, w_aux, y_aux, ldy_aux);
     } else {
