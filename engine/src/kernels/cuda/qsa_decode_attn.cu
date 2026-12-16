@@ -38,14 +38,32 @@ constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401f));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201f));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101f));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, true));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 __device__ __forceinline__ float warp_max(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401f)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x201f)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101f)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4e, 0xf, 0xf, true)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xb1, 0xf, 0xf, true)));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
+#endif
 }
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
@@ -155,28 +173,38 @@ template <int GG> __device__ __forceinline__ void fold_cell_v3(float (&acc)[GG],
 // Exact-intent score reduce-scatter: the same butterfly pairs as twelve warp_sum calls,
 // with 16 shuffle exchanges instead of 60. Used only by the opt-in gfx906 INT8
 // query-swizzled specialization; softmax, value accumulation and merge are unchanged.
+template <int M> __device__ __forceinline__ float qsa_hip_xor(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int x = __float_as_int(v);
+    if constexpr (M == 1) return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+    else if constexpr (M == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+    else return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (M << 10) | 0x1f));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, M);
+#endif
+}
 __device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int lane) {
     float r8[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+        r8[i] = (hi ? part[i + 8] : part[i]) + qsa_hip_xor<16>(hi ? part[i] : part[i + 8]);
     }
     float r4[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const bool hi = (lane & 8) != 0;
-        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+        r4[i] = (hi ? r8[i + 4] : r8[i]) + qsa_hip_xor<8>(hi ? r8[i] : r8[i + 4]);
     }
     float r2[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const bool hi = (lane & 4) != 0;
-        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + qsa_hip_xor<4>(hi ? r4[i] : r4[i + 2]);
     }
     const bool hi2 = (lane & 2) != 0;
-    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
-    return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
+    const float r1 = (hi2 ? r2[1] : r2[0]) + qsa_hip_xor<2>(hi2 ? r2[0] : r2[1]);
+    return r1 + qsa_hip_xor<1>(r1);
 }
 __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
@@ -589,6 +617,11 @@ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
         const int x = __float_as_int(v);
         if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
         else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));   // row_xmask:M
+    } else {
+        const int x = __float_as_int(v);
+        if constexpr (M == 1) return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+        else if constexpr (M == 2) return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+        else return __int_as_float(__builtin_amdgcn_ds_swizzle(x, (M << 10) | 0x1f));
     }
 #endif
     return __shfl_xor_sync(0xffffffffu, v, M);

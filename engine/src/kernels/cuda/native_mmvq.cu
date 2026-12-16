@@ -152,19 +152,37 @@ static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Bl
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401f));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x201f));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x101f));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 0xf, 0xf, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 0xf, 0xf, true));
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
     }
     return x;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401f)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x201f)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x101f)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 0xf, 0xf, true)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 0xf, 0xf, true)));
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
     }
     return x;
+#endif
 }
 
 __launch_bounds__(QUANT_THREADS, 1)

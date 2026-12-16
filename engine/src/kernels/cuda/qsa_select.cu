@@ -2059,8 +2059,16 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#if defined(__HIP_DEVICE_COMPILE__)
+                d += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(d), 0x401f));
+                d += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(d), 0x201f));
+                d += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(d), 0x101f));
+                d += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(d), 0x4e, 0xf, 0xf, true));
+                d += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(d), 0xb1, 0xf, 0xf, true));
+#else
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+#endif
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -2094,6 +2102,15 @@ __device__ __forceinline__ float wide_l8_dot4_rs(const float4* row_k, const floa
         d[h] = (wide_l8_part4(k0, qv[h][0]) + wide_l8_part4(k1, qv[h][1])) +
                (wide_l8_part4(k2, qv[h][2]) + wide_l8_part4(k3, qv[h][3]));
     float r2[2];
+#if defined(__HIP_DEVICE_COMPILE__)
+    r2[0] = (hi4 ? d[2] : d[0]) + __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(hi4 ? d[0] : d[2]), 0x101f));
+    r2[1] = (hi4 ? d[3] : d[1]) + __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(hi4 ? d[1] : d[3]), 0x101f));
+    float r = (hi2 ? r2[1] : r2[0]) + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(hi2 ? r2[0] : r2[1]), 0x4e, 0xf, 0xf, true));
+    r += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(r), 0xb1, 0xf, 0xf, true));
+    const float s1 = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(r), 0x4e, 0xf, 0xf, true));
+    const float s2 = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(r), 0x101f));
+    const float s3 = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(r), 0x181f));
+#else
     r2[0] = (hi4 ? d[2] : d[0]) + __shfl_xor_sync(0xffffffffu, hi4 ? d[0] : d[2], 4);
     r2[1] = (hi4 ? d[3] : d[1]) + __shfl_xor_sync(0xffffffffu, hi4 ? d[1] : d[3], 4);
     float r = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
@@ -2101,6 +2118,7 @@ __device__ __forceinline__ float wide_l8_dot4_rs(const float4* row_k, const floa
     const float s1 = __shfl_xor_sync(0xffffffffu, r, 2);
     const float s2 = __shfl_xor_sync(0xffffffffu, r, 4);
     const float s3 = __shfl_xor_sync(0xffffffffu, r, 6);
+#endif
     float score = 0.0f;
     score += r > 0.0f ? r : 0.0f;
     score += s1 > 0.0f ? s1 : 0.0f;
