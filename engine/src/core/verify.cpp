@@ -2227,9 +2227,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // hyper-connection read's `lo_`, which the read below rewrites.
             static const bool ple_post_env = [] {
                 const char* e = std::getenv("STRATA_DF_PLE");
+#if defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
+                return e == nullptr || std::atoi(e) != 0;
+#else
                 return e != nullptr && std::atoi(e) != 0;
+#endif
             }();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
                                   (ple_post_env || tree_rec_);
 #else
@@ -2265,7 +2269,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else
 #endif
                     if (batch_rec_) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL)
                         float* histories[kVerifyMaxT];
                         for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
                         native_ple_postops_slot_batch(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,

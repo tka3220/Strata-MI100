@@ -2986,12 +2986,36 @@ namespace {
 
 using hip_i32x4 = int __attribute__((ext_vector_type(4)));
 
+constexpr int kHipSkStreams = 4;
+constexpr int kHipSkMaxCtas = 512;
+constexpr int kHipSkMaxTiles = 256;
+__device__ float g_hip_sk_partials[kHipSkStreams][kHipSkMaxCtas * 256];
+__device__ unsigned int g_hip_sk_cnt[kHipSkStreams][kHipSkMaxTiles];
+
+static int hip_sk_stream_slot(cudaStream_t s) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_HIP_SK_L2");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    if (!enabled) return -1;
+    static cudaStream_t slots[kHipSkStreams] = {};
+    static int n_slots = 0;
+    for (int i = 0; i < n_slots; ++i) {
+        if (slots[i] == s) return i;
+    }
+    if (n_slots < kHipSkStreams) {
+        slots[n_slots] = s;
+        return n_slots++;
+    }
+    return -1;
+}
+
 // MI100 (gfx908) MFMA 16x16x16i8 single-pass Q6_K dense GEMM for T <= 16.
 // 4 wave64 warps (256 threads) per CTA, 16*BM_TILES output rows per CTA, 256-elem K super-blocks double-buffered in LDS.
 template <int BM_TILES, bool SPLIT_K>
 __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, int sk_slot = -1) {
 #if defined(__gfx908__)
     constexpr int BM = 16 * BM_TILES;
     const int tid = (int) threadIdx.x;
@@ -3145,6 +3169,31 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
 
     const int row = tid & 15;
     const int tok = tid >> 4;
+    if constexpr (SPLIT_K && BM_TILES == 1) {
+        if (sk_slot >= 0) {
+            const float val = sm.red[0][row][tok] + sm.red[1][row][tok] + sm.red[2][row][tok] + sm.red[3][row][tok];
+            const unsigned tile_id = blockIdx.x;
+            const unsigned bz = blockIdx.y;
+            const unsigned ks_n = gridDim.y;
+            g_hip_sk_partials[sk_slot][((size_t) tile_id * ks_n + bz) * 256u + (unsigned) tid] = val;
+            __threadfence();
+            __syncthreads();
+            __shared__ unsigned sk_last;
+            if (tid == 0) {
+                const unsigned prev = atomicAdd(&g_hip_sk_cnt[sk_slot][tile_id], 1u);
+                sk_last = (prev == ks_n - 1u) ? 1u : 0u;
+                if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
+            }
+            __syncthreads();
+            if (sk_last && tok < T && m0 + row < n_out) {
+                float total = 0.0f;
+                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            }
+            return;
+        }
+    }
     if (tok < T) {
 #pragma unroll
         for (int bt = 0; bt < BM_TILES; ++bt) {
@@ -3160,7 +3209,7 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q6k_kernel(
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) sk_slot;
 #endif
 }
 
@@ -3508,7 +3557,7 @@ __global__ void __launch_bounds__(256, 4) dense_i8_tc_hip_q4k_sb_kernel(
 template <int BM_TILES, bool SPLIT_K>
 __global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : 3) dense_i8_tc_hip_q4k_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, int sk_slot = -1) {
 #if defined(__gfx908__)
     constexpr int BM = 16 * BM_TILES;
     const int tid = (int) threadIdx.x;
@@ -3653,6 +3702,31 @@ __global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : 3) dense_i8_tc_hip_q4
 
     const int row = tid & 15;
     const int tok = tid >> 4;
+    if constexpr (SPLIT_K && BM_TILES == 1) {
+        if (sk_slot >= 0) {
+            const float val = sm.red[0][row][tok] + sm.red[1][row][tok] + sm.red[2][row][tok] + sm.red[3][row][tok];
+            const unsigned tile_id = blockIdx.x;
+            const unsigned bz = blockIdx.y;
+            const unsigned ks_n = gridDim.y;
+            g_hip_sk_partials[sk_slot][((size_t) tile_id * ks_n + bz) * 256u + (unsigned) tid] = val;
+            __threadfence();
+            __syncthreads();
+            __shared__ unsigned sk_last;
+            if (tid == 0) {
+                const unsigned prev = atomicAdd(&g_hip_sk_cnt[sk_slot][tile_id], 1u);
+                sk_last = (prev == ks_n - 1u) ? 1u : 0u;
+                if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
+            }
+            __syncthreads();
+            if (sk_last && tok < T && m0 + row < n_out) {
+                float total = 0.0f;
+                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            }
+            return;
+        }
+    }
     if (tok < T) {
 #pragma unroll
         for (int bt = 0; bt < BM_TILES; ++bt) {
@@ -3668,7 +3742,7 @@ __global__ void __launch_bounds__(256, BM_TILES == 1 ? 4 : 3) dense_i8_tc_hip_q4
         }
     }
 #else
-    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) sk_slot;
 #endif
 }
 
@@ -3690,7 +3764,7 @@ template <int BM_TILES, bool SPLIT_K>
 __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_pair_kernel(
     const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2,
     const Q81Block* __restrict__ xq, float* __restrict__ y1, float* __restrict__ y2,
-    int n_in, int n_out, int T) {
+    int n_in, int n_out, int T, int sk_slot = -1) {
 #if defined(__gfx908__)
     const uint8_t* __restrict__ weights = (blockIdx.y == 0) ? w1 : w2;
     float* __restrict__ y = (blockIdx.y == 0) ? y1 : y2;
@@ -3819,6 +3893,33 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_pair_kernel(
         for (int i = 0; i < 4; ++i) sm.red[warp][bt * 16 + idx][kg * 4 + i] = acc[bt][i];
     }
     __syncthreads();
+    if constexpr (SPLIT_K && BM_TILES == 1) {
+        if (sk_slot >= 0) {
+            const int row = tid & 15;
+            const int tok = tid >> 4;
+            const float val = sm.red[0][row][tok] + sm.red[1][row][tok] + sm.red[2][row][tok] + sm.red[3][row][tok];
+            const unsigned tile_id = blockIdx.y * gridDim.x + blockIdx.x;
+            const unsigned bz = blockIdx.z;
+            const unsigned ks_n = gridDim.z;
+            g_hip_sk_partials[sk_slot][((size_t) tile_id * ks_n + bz) * 256u + (unsigned) tid] = val;
+            __threadfence();
+            __syncthreads();
+            __shared__ unsigned sk_last;
+            if (tid == 0) {
+                const unsigned prev = atomicAdd(&g_hip_sk_cnt[sk_slot][tile_id], 1u);
+                sk_last = (prev == ks_n - 1u) ? 1u : 0u;
+                if (sk_last) atomicExch(&g_hip_sk_cnt[sk_slot][tile_id], 0u);
+            }
+            __syncthreads();
+            if (sk_last && tok < T && m0 + row < n_out) {
+                float total = 0.0f;
+                const volatile float* pb = g_hip_sk_partials[sk_slot] + (size_t) tile_id * ks_n * 256u + (unsigned) tid;
+                for (unsigned k = 0; k < ks_n; ++k) total += pb[(size_t) k * 256u];
+                y[(size_t) tok * (size_t) n_out + (size_t) (m0 + row)] = total;
+            }
+            return;
+        }
+    }
     if (warp == 0) {
 #pragma unroll
         for (int bt = 0; bt < BM_TILES; ++bt) {
@@ -3842,7 +3943,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_hip_q4k_pair_kernel(
         }
     }
 #else
-    (void) w1; (void) w2; (void) xq; (void) y1; (void) y2; (void) n_in; (void) n_out; (void) T;
+    (void) w1; (void) w2; (void) xq; (void) y1; (void) y2; (void) n_in; (void) n_out; (void) T; (void) sk_slot;
 #endif
 }
 
@@ -3876,18 +3977,23 @@ bool dense_i8_tc_hip_mmvq_pair(int ggml_type, const void* w1, const void* w2, co
     if (total_ctas <= 64u && n_sb >= 4) ks = 4u;
     else if (total_ctas <= 128u && n_sb >= 2) ks = 2u;
     if (ks > 1u) {
-        const size_t ybytes = (size_t) T * (size_t) n_out * sizeof(float);
-        if ((ybytes & 15u) == 0 && (((uintptr_t) y1 & 15u) == 0) && (((uintptr_t) y2 & 15u) == 0)) {
-            const size_t n_u4 = ybytes >> 4;
-            hip_zero2_kernel<<<(unsigned) ((n_u4 + 255u) / 256u), 256, 0, s>>>(
-                reinterpret_cast<uint4*>(y1), reinterpret_cast<uint4*>(y2), n_u4);
-        } else {
-            (void) cudaMemsetAsync(y1, 0, ybytes, s);
-            (void) cudaMemsetAsync(y2, 0, ybytes, s);
+        int sk_slot = (total_ctas <= (unsigned) kHipSkMaxTiles && total_ctas * ks <= (unsigned) kHipSkMaxCtas)
+                          ? hip_sk_stream_slot(s)
+                          : -1;
+        if (sk_slot < 0) {
+            const size_t ybytes = (size_t) T * (size_t) n_out * sizeof(float);
+            if ((ybytes & 15u) == 0 && (((uintptr_t) y1 & 15u) == 0) && (((uintptr_t) y2 & 15u) == 0)) {
+                const size_t n_u4 = ybytes >> 4;
+                hip_zero2_kernel<<<(unsigned) ((n_u4 + 255u) / 256u), 256, 0, s>>>(
+                    reinterpret_cast<uint4*>(y1), reinterpret_cast<uint4*>(y2), n_u4);
+            } else {
+                (void) cudaMemsetAsync(y1, 0, ybytes, s);
+                (void) cudaMemsetAsync(y2, 0, ybytes, s);
+            }
         }
         dense_i8_tc_hip_q4k_pair_kernel<1, true><<<dim3(gm, 2u, ks), 256, 0, s>>>(
             reinterpret_cast<const uint8_t*>(w1), reinterpret_cast<const uint8_t*>(w2),
-            reinterpret_cast<const Q81Block*>(x_q8_1), y1, y2, n_in, n_out, T);
+            reinterpret_cast<const Q81Block*>(x_q8_1), y1, y2, n_in, n_out, T, sk_slot);
     } else {
         dense_i8_tc_hip_q4k_pair_kernel<1, false><<<dim3(gm, 2u, 1u), 256, 0, s>>>(
             reinterpret_cast<const uint8_t*>(w1), reinterpret_cast<const uint8_t*>(w2),
@@ -3939,8 +4045,11 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 4;
         }();
         if (ks > 1u) {
-            (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
-            dense_i8_tc_hip_q6k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            const int sk_slot = (grid <= (unsigned) kHipSkMaxTiles && grid * ks <= (unsigned) kHipSkMaxCtas)
+                                    ? hip_sk_stream_slot(s)
+                                    : -1;
+            if (sk_slot < 0) (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
+            dense_i8_tc_hip_q6k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T, sk_slot);
         } else if (n_out >= 32768 && q6k_lm_bm == 4) {
             const unsigned g4 = (unsigned) ((n_out + 63) / 64);
             dense_i8_tc_hip_q6k_sb_kernel<4, false, 3><<<g4, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
@@ -3963,8 +4072,11 @@ bool dense_i8_tc_hip_mmvq(int ggml_type, const void* weights, const void* x_q8_1
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 2;
         }();
         if (ks > 1u) {
-            (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
-            dense_i8_tc_hip_q4k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            const int sk_slot = (grid <= (unsigned) kHipSkMaxTiles && grid * ks <= (unsigned) kHipSkMaxCtas)
+                                    ? hip_sk_stream_slot(s)
+                                    : -1;
+            if (sk_slot < 0) (void) cudaMemsetAsync(y, 0, (size_t) T * (size_t) n_out * sizeof(float), s);
+            dense_i8_tc_hip_q4k_kernel<1, true><<<dim3(grid, ks), 256, 0, s>>>(w, xq, y, n_in, n_out, T, sk_slot);
         } else if ((q4k_bm == 2 && n_out >= 8192) || (q4k_bm >= 3 && n_out >= 4096)) {
             const unsigned g2 = (unsigned) ((n_out + 31) / 32);
             dense_i8_tc_hip_q4k_kernel<2, false><<<g2, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
