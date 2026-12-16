@@ -3040,7 +3040,24 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
 #endif  // !__HIPCC__
 
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
-// 32-lane sub-wave top-8 over 256 experts (2 float4s/lane, width=32 ds_swizzle shuffles, all 16 tokens in 1 pass).
+template <int M>
+__device__ __forceinline__ float hip_swz_xor_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (M << 10) | 0x1f));
+}
+template <int M>
+__device__ __forceinline__ int hip_swz_xor_i32(int v) {
+    return __builtin_amdgcn_ds_swizzle(v, (M << 10) | 0x1f);
+}
+template <int P>
+__device__ __forceinline__ float hip_dpp_quad_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), P, 0xf, 0xf, true));
+}
+template <int P>
+__device__ __forceinline__ int hip_dpp_quad_i32(int v) {
+    return __builtin_amdgcn_mov_dpp(v, P, 0xf, 0xf, true);
+}
+
+// 32-lane sub-wave top-8 over 256 experts (2 float4s/lane, native ds_swizzle + DPP, all 16 tokens in 1 pass).
 __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ logits,
                                                        int32_t* __restrict__ ids,
                                                        float* __restrict__ weights) {
@@ -3059,28 +3076,53 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
     };
     const int base0 = lane * 4;
     const int base1 = 128 + lane * 4;
+    auto local_max = [&](float& b, int& e) {
+        b = values[0]; e = base0;
+        if (values[1] > b) { b = values[1]; e = base0 + 1; }
+        if (values[2] > b) { b = values[2]; e = base0 + 2; }
+        if (values[3] > b) { b = values[3]; e = base0 + 3; }
+        if (values[4] > b) { b = values[4]; e = base1; }
+        if (values[5] > b) { b = values[5]; e = base1 + 1; }
+        if (values[6] > b) { b = values[6]; e = base1 + 2; }
+        if (values[7] > b) { b = values[7]; e = base1 + 3; }
+    };
+    float my_best;
+    int my_exp;
+    local_max(my_best, my_exp);
     float sel_logit = -3.402823466e+38f;
     float top0_logit = -3.402823466e+38f;
     int32_t sel_eid = -1;
 #pragma unroll
     for (int rank = 0; rank < 8; ++rank) {
-        float best = values[0];
-        int expert = base0;
-        if (values[1] > best) { best = values[1]; expert = base0 + 1; }
-        if (values[2] > best) { best = values[2]; expert = base0 + 2; }
-        if (values[3] > best) { best = values[3]; expert = base0 + 3; }
-        if (values[4] > best) { best = values[4]; expert = base1; }
-        if (values[5] > best) { best = values[5]; expert = base1 + 1; }
-        if (values[6] > best) { best = values[6]; expert = base1 + 2; }
-        if (values[7] > best) { best = values[7]; expert = base1 + 3; }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor(best, mask, 32);
-            const int other_id = __shfl_xor(expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        float best = my_best;
+        int expert = my_exp;
+        {
+            const float o = hip_dpp_quad_f32<0xb1>(best);
+            const int oi = hip_dpp_quad_i32<0xb1>(expert);
+            if (o > best || (o == best && oi < expert)) { best = o; expert = oi; }
+        }
+        {
+            const float o = hip_dpp_quad_f32<0x4e>(best);
+            const int oi = hip_dpp_quad_i32<0x4e>(expert);
+            if (o > best || (o == best && oi < expert)) { best = o; expert = oi; }
+        }
+        {
+            const float o = hip_swz_xor_f32<4>(best);
+            const int oi = hip_swz_xor_i32<4>(expert);
+            if (o > best || (o == best && oi < expert)) { best = o; expert = oi; }
+        }
+        {
+            const float o = hip_swz_xor_f32<8>(best);
+            const int oi = hip_swz_xor_i32<8>(expert);
+            if (o > best || (o == best && oi < expert)) { best = o; expert = oi; }
+        }
+        {
+            const float o = hip_swz_xor_f32<16>(best);
+            const int oi = hip_swz_xor_i32<16>(expert);
+            if (o > best || (o == best && oi < expert)) { best = o; expert = oi; }
         }
         if (rank == 0) top0_logit = best;
-        if (((expert & 127) >> 2) == lane) {
+        if (my_exp == expert) {
             const int hi = (expert >> 7) & 1;
             const int rem = expert & 3;
             if (hi == 0) {
@@ -3094,13 +3136,15 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
                 else if (rem == 2) values[6] = -INFINITY;
                 else values[7] = -INFINITY;
             }
+            local_max(my_best, my_exp);
         }
         if (rank == lane) { sel_logit = best; sel_eid = expert; }
     }
-    const float w_raw = (lane < 8) ? expf(sel_logit - top0_logit) : 0.0f;
+    const float w_raw = (lane < 8) ? __expf(sel_logit - top0_logit) : 0.0f;
     float selected_sum = w_raw;
-#pragma unroll
-    for (int mask = 4; mask; mask >>= 1) selected_sum += __shfl_xor(selected_sum, mask, 32);
+    selected_sum += hip_dpp_quad_f32<0xb1>(selected_sum);
+    selected_sum += hip_dpp_quad_f32<0x4e>(selected_sum);
+    selected_sum += hip_swz_xor_f32<4>(selected_sum);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
     if (lane < 8) {
         ids[lane] = sel_eid;
