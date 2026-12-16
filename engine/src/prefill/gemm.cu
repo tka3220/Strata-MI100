@@ -1180,17 +1180,20 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #if defined(__HIPCC__)
-    if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
-        // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
-        if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
+    if ((f16_io_ || x_f16) && beta == 0.0f && ldx == 0) {   // X is FP16; W goes through the dequantization scratch as FP16
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
-            bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
+            const unsigned nb = (unsigned) std::min<int64_t>(1024, (n * K + 255) / 256);
+            bf16_to_f16_rows<<<nb, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
         }
         return;
+    }
+    if (f16_io_) {
+        std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n");
+        std::exit(1);
     }
 #endif
     const float alpha = 1.0f;

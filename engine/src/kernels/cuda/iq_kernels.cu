@@ -7762,6 +7762,55 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     return cudaGetLastError() == cudaSuccess;
 }
 
+namespace {
+__global__ void i8_group_hist_kernel(const int32_t* __restrict__ ids, int64_t n, int n_expert,
+                                     int32_t* __restrict__ grp_start, int32_t* __restrict__ d_ne,
+                                     int32_t* __restrict__ cursor) {
+    __shared__ int32_t s_cnt[512];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_expert; e += blockDim.x) s_cnt[e] = 0;
+    __syncthreads();
+    for (int64_t i = tid; i < n; i += blockDim.x) {
+        const int e = ids[i];
+        if ((unsigned) e < (unsigned) n_expert) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int32_t sum = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            grp_start[e] = sum;
+            cursor[e] = sum;
+            sum += s_cnt[e];
+        }
+        grp_start[n_expert] = sum;
+        *d_ne = n_expert;
+    }
+}
+
+__global__ void i8_group_scatter_kernel(const int32_t* __restrict__ ids, int64_t n, int k, int n_expert,
+                                        int32_t* __restrict__ cursor, int32_t* __restrict__ slot_dev,
+                                        int32_t* __restrict__ src_dev) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int e = ids[i];
+    if ((unsigned) e >= (unsigned) n_expert) return;
+    const int32_t p = atomicAdd(&cursor[e], 1);
+    slot_dev[i] = p;
+    src_dev[p] = (int32_t) (i / k);
+}
+}  // namespace
+
+void native_expert_i8_group_ids(const int32_t* ids, int64_t n, int k, int n_expert,
+                                int32_t* grp_start, int32_t* d_ne, int32_t* cursor,
+                                int32_t* slot_dev, int32_t* src_dev, void* stream) {
+    if (n <= 0 || n_expert <= 0 || n_expert > 512) return;
+    cudaStream_t s = (cudaStream_t) stream;
+    i8_group_hist_kernel<<<1, 256, 0, s>>>(ids, n, n_expert, grp_start, d_ne, cursor);
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    i8_group_scatter_kernel<<<blocks, 256, 0, s>>>(ids, n, k, n_expert, cursor, slot_dev, src_dev);
+    check("native_expert_i8_group_ids");
+}
+
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
@@ -7825,8 +7874,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     }
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+#if defined(STRATA_HIP_GFX906)
+    const int n8_sw = i8_switch_parse(std::getenv("STRATA_I8_N8"));
+    const bool use_n8 = (n8_sw == 1);   // MI100 gfx908: MFMA path (NR=false) is much faster than scalar dp4a N8 even at TM=2
+#else
+    const bool use_n8 = i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm);   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+#endif
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
-             cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+             cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), use_n8, gg};
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;

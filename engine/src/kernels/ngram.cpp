@@ -849,7 +849,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
     const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(16u, max_thr) : 1u;
     if (n_thr > 1u) {
         // Only a LOCKED table is sure to be in RAM. One touched at open but not locked (RLIMIT_MEMLOCK too small) is
         // reclaimable, and on a unified-memory box the expert fill right after open evicts most of it: skipping the
@@ -870,7 +870,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         std::atomic<uint64_t> valid_rows{0};
         if (in_ram) {
             // --ple-io ram already faulted/locked every page into RAM: skip 32K+ per-row madvise syscalls and run ONE
-            // thread-team pass over the whole batch.
+            // thread-team pass over the whole batch with software prefetching to hide DRAM latency.
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
@@ -878,7 +878,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
                 uint64_t ok = 0;
-                for (size_t i = lo; i < hi; ++i) ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                for (size_t i = lo; i < hi; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (i + 16 < hi && rows[i + 16] < n_rows)
+                        __builtin_prefetch(data + (size_t) rows[i + 16] * rb, 0, 0);
+#endif
+                    ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                }
                 valid_rows.fetch_add(ok, std::memory_order_relaxed);
             };
             for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
@@ -953,17 +959,40 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t* o = out + i * PLE_ROW_BYTES;
-        if (rows[i] >= impl_->n_rows) {
-            // a row past the table reads as +0.0f (read_row): scale 0 and code 8 (value +1) in every nibble decode to +0.0f
-            // on the device, where all-zero bytes would decode to -0.0f (scale 0 times code 0's value -127)
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
-                uint8_t* blk = o + (size_t) b * 18;
-                std::memset(blk, 0, 2);
-                std::memset(blk + 2, 0x88, 16);
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    auto copy_range = [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 16 < hi && rows[i + 16] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + 16] * PLE_ROW_BYTES, 0, 0);
+#endif
+            uint8_t* o = out + i * PLE_ROW_BYTES;
+            if (rows[i] >= n_rows) {
+                for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                    uint8_t* blk = o + (size_t) b * 18;
+                    std::memset(blk, 0, 2);
+                    std::memset(blk + 2, 0x88, 16);
+                }
+            } else {
+                std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        }
+    };
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    const unsigned use_thr = (n >= 2048 && max_thr > 1 && impl_->locked) ? std::min(8u, max_thr) : 1u;
+    if (use_thr > 1u) {
+        std::vector<std::thread> workers;
+        workers.reserve(use_thr - 1u);
+        for (unsigned tid = 1u; tid < use_thr; ++tid) {
+            const size_t lo = (n * tid) / use_thr;
+            const size_t hi = (n * (tid + 1u)) / use_thr;
+            workers.emplace_back(copy_range, lo, hi);
+        }
+        copy_range(0u, n / use_thr);
+        for (auto& th : workers) th.join();
+    } else {
+        copy_range(0u, n);
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
