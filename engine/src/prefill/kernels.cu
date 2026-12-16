@@ -179,6 +179,44 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+    if constexpr ((N & 3) == 0) {
+        constexpr int N4 = N / 4;
+        const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= T * N4) return;
+        const int64_t t = i4 / N4, d4 = i4 % N4;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const float4* R4 = reinterpret_cast<const float4*>(R);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int64_t j4 = t * (D / 4) + (int64_t) c * N4 + d4;
+            const float rsc = rs[t * HC + c];
+            const float4 rv = R4[j4];
+            const float4 wv = w4[(int64_t) c * N4 + d4];
+            const float4 gv = g4[j4];
+            s0 = fmaf(rv.x * rsc * wv.x, sigm(gv.x), s0);
+            s1 = fmaf(rv.y * rsc * wv.y, sigm(gv.y), s1);
+            s2 = fmaf(rv.z * rsc * wv.z, sigm(gv.z), s2);
+            s3 = fmaf(rv.w * rsc * wv.w, sigm(gv.w), s3);
+        }
+        const float inv = 1.0f / (float) HC;
+        s0 *= inv; s1 *= inv; s2 *= inv; s3 *= inv;
+        if (mixed) reinterpret_cast<float4*>(mixed)[i4] = make_float4(s0, s1, s2, s3);
+        if (mixed16) {
+            const uint16_t h0 = act16(s0), h1 = act16(s1), h2 = act16(s2), h3 = act16(s3);
+            reinterpret_cast<uint2*>(mixed16)[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+            if (mixed16_lo) {
+                const uint16_t l0 = bf_lo(s0, h0), l1 = bf_lo(s1, h1), l2 = bf_lo(s2, h2), l3 = bf_lo(s3, h3);
+                reinterpret_cast<uint2*>(mixed16_lo)[i4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+            }
+        }
+        if (mixed_h) {
+            const uint16_t h0 = hf(s0), h1 = hf(s1), h2 = hf(s2), h3 = hf(s3);
+            reinterpret_cast<uint2*>(mixed_h)[i4] = make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+        }
+        return;
+    }
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -288,7 +326,6 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-#if !defined(__HIPCC__)
 // K9-C2 (STRATA_PF_FUSE_COMBINE_WRITE / STRATA_PF_FUSE_INJECT / STRATA_PF_DM16): 1-block-per-token deterministic HC write + next norm.
 // - Reads bo ONCE (instead of HC=4x) when FUSE_COMBINE=false.
 // - Fuses moe_combine directly into bo_v[GRW_PER4] registers when FUSE_COMBINE=true (0 bo DRAM traffic; bit-exact
@@ -296,7 +333,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
 template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16 = false>
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
 __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
 #else
 __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
@@ -489,6 +526,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
     }
 }
 
+#if !defined(__HIPCC__)
 // ---- Scaled-FP16 Hyper-Connection Residual (STRATA_PF_R16=1, clean-room MIT)
 // Stores R16 = fp16(R * 0.25f) (10-bit mantissa, range +-262,016), halving all 78 HC read + write DRAM hops.
 // Schedule tuned on RTX 5090 sm_120 (1,200 NVRTC trials): L2 prefetch next stream, L2::256B loads, .wt R stores,
@@ -3873,6 +3911,278 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+
+// CDNA1 (gfx908) fused hyper-connection up-projection + gr_mix_r using FP16 MFMA (184.6 TFLOPS, 2x BF16 MFMA).
+// Stages K in 64-wide tiles of w_up (converted BF16->FP16 in LDS: 128 x 68 x 2B = 17 KB -> 3 blocks/CU, 0 bank conflicts).
+// Each wave64 computes 16 tokens x 32 cols x 4 streams; epilogue runs gr_mix_r in registers with coalesced R/w/mixed access.
+typedef _Float16 um908_h4 __attribute__((ext_vector_type(4)));
+typedef float um908_f4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ um908_f4 um908_mfma(um908_h4 a, um908_h4 b, um908_f4 c) {
+#if defined(__gfx908__)
+    return __builtin_amdgcn_mfma_f32_16x16x16f16(a, b, c, 0, 0, 0);
+#else
+    (void) a; (void) b; return c;
+#endif
+}
+__device__ __forceinline__ um908_h4 um908_h4_from_u2(uint2 u) {
+    return __builtin_bit_cast(um908_h4, u);
+}
+__device__ __forceinline__ uint32_t um908_bf2_to_h2(uint32_t u) {
+    const float f0 = fminf(fmaxf(__uint_as_float(u << 16), -65504.0f), 65504.0f);
+    const float f1 = fminf(fmaxf(__uint_as_float(u & 0xffff0000u), -65504.0f), 65504.0f);
+    const __half2 h2 = __floats2half2_rn(f0, f1);
+    return __builtin_bit_cast(uint32_t, h2);
+}
+constexpr int UM908_T = 128, UM908_D = 32, UM908_K = 32, UM908_LD = UM908_K + 4;
+__global__ void __launch_bounds__(512) gr_upmix_gfx908_kernel(const uint16_t* __restrict__ lo16,
+                                                              const uint16_t* __restrict__ wu,
+                                                              const float* __restrict__ R,
+                                                              const float* __restrict__ rs,
+                                                              const float* __restrict__ w,
+                                                              float* __restrict__ mixed,
+                                                              uint16_t* __restrict__ mixed16,
+                                                              uint16_t* __restrict__ mixed_h,
+                                                              int64_t T) {
+    __shared__ __align__(16) uint16_t sA[UM908_T][UM908_LD];
+    __shared__ __align__(16) uint16_t sB[HC * UM908_D][UM908_LD];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, l16 = lane & 15, kg = lane >> 4;
+    // blockIdx.x = T tile, blockIdx.y = D tile: keeps all T-blocks for a given D-slice resident on the CUs
+    // together so the 64 KB wu slice stays hot in L2 cache instead of streaming from HBM 16x.
+    const int64_t blk_t0 = (int64_t) blockIdx.x * UM908_T;
+    const int64_t t0 = blk_t0 + 16 * wave;
+    const int d0 = blockIdx.y * UM908_D;
+    const bool f16 = g_act_f16 != 0;
+
+    // Coalesced 1-uint4-per-thread staging indices for both sA (128x32) and sB (128x32)
+    const int rr = tid >> 2, q = tid & 3;
+    const int64_t ta_load = (blk_t0 + rr < T) ? (blk_t0 + rr) : (T - 1);
+    const int c_load = rr / UM908_D, dd_load = rr % UM908_D;
+    const uint16_t* a_src = lo16 + ta_load * LR + 8 * q;
+    const uint16_t* b_src = wu + (size_t) (c_load * N + d0 + dd_load) * LR + 8 * q;
+
+    um908_f4 acc[HC][2];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        acc[c][0] = um908_f4{0.f, 0.f, 0.f, 0.f};
+        acc[c][1] = um908_f4{0.f, 0.f, 0.f, 0.f};
+    }
+
+    uint4 va = *reinterpret_cast<const uint4*>(a_src);
+    uint4 vb = *reinterpret_cast<const uint4*>(b_src);
+    for (int k0 = 0; k0 < LR; k0 += UM908_K) {
+        uint32_t* a32 = reinterpret_cast<uint32_t*>(&va);
+        uint32_t* b32 = reinterpret_cast<uint32_t*>(&vb);
+        if (!f16) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a32[j] = um908_bf2_to_h2(a32[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b32[j] = um908_bf2_to_h2(b32[j]);
+        *reinterpret_cast<uint2*>(&sA[rr][8 * q]) = make_uint2(a32[0], a32[1]);
+        *reinterpret_cast<uint2*>(&sA[rr][8 * q + 4]) = make_uint2(a32[2], a32[3]);
+        *reinterpret_cast<uint2*>(&sB[rr][8 * q]) = make_uint2(b32[0], b32[1]);
+        *reinterpret_cast<uint2*>(&sB[rr][8 * q + 4]) = make_uint2(b32[2], b32[3]);
+        __syncthreads();
+
+        // Prefetch next K-tile from global memory while MFMA consumes current LDS tile
+        uint4 va_next, vb_next;
+        if (k0 + UM908_K < LR) {
+            va_next = *reinterpret_cast<const uint4*>(a_src + k0 + UM908_K);
+            vb_next = *reinterpret_cast<const uint4*>(b_src + k0 + UM908_K);
+        }
+        if (t0 < T) {
+#pragma unroll
+            for (int ks = 0; ks < UM908_K; ks += 16) {
+                const uint2 au = *reinterpret_cast<const uint2*>(&sA[16 * wave + l16][ks + 4 * kg]);
+                const um908_h4 a = um908_h4_from_u2(au);
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const uint2 bu0 = *reinterpret_cast<const uint2*>(&sB[c * UM908_D + l16][ks + 4 * kg]);
+                    const uint2 bu1 = *reinterpret_cast<const uint2*>(&sB[c * UM908_D + 16 + l16][ks + 4 * kg]);
+                    acc[c][0] = um908_mfma(a, um908_h4_from_u2(bu0), acc[c][0]);
+                    acc[c][1] = um908_mfma(a, um908_h4_from_u2(bu1), acc[c][1]);
+                }
+            }
+        }
+        if (k0 + UM908_K < LR) {
+            va = va_next;
+            vb = vb_next;
+            __syncthreads();
+        }
+    }
+
+    if (t0 >= T) return;
+#pragma unroll
+    for (int n16 = 0; n16 < 2; ++n16) {
+        const int d = d0 + n16 * 16 + l16;
+        float wc[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) wc[c] = w[c * N + d];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int64_t t = t0 + 4 * kg + i;
+            if (t >= T) continue;
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float x = R[t * D + c * N + d] * rs[t * HC + c] * wc[c];
+                s = fmaf(x, sigm(acc[c][n16][i]), s);
+            }
+            s /= (float) HC;
+            if (mixed) mixed[t * N + d] = s;
+            if (mixed16) mixed16[t * N + d] = act16(s);
+            if (mixed_h) mixed_h[t * N + d] = hf(s);
+        }
+    }
+}
+
+// CDNA1 (gfx908) exact FP32 hyper-connection inject projection: inj[T, HC] = xn16[T, D] x wi[HC, D]^T.
+// Replaces rocBLAS BF16 MT128x96x64 on N=4 (50 ms, 95.8% tile waste) with a ~6.5 ms memory-bound kernel.
+// 1 block per token, 256 threads (4 wave64s), coalesced uint4 loads (8 uint16 = 16 B), wi (64 KB) hits L2.
+__device__ __forceinline__ float inj908_bf2f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
+__global__ void __launch_bounds__(256) gr_inject_gfx908_kernel(const uint16_t* __restrict__ xn16, int64_t ldx,
+                                                               const uint16_t* __restrict__ wi,
+                                                               float* __restrict__ inj, int64_t T) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const bool f16 = g_act_f16 != 0;
+    const uint16_t* xrow = xn16 + t * ldx;
+
+    float acc[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) acc[c] = 0.0f;
+
+    for (int k = tid * 8; k < D; k += 256 * 8) {
+        const uint4 vx = *reinterpret_cast<const uint4*>(xrow + k);
+        const uint32_t xw[4] = {vx.x, vx.y, vx.z, vx.w};
+        float xf[8];
+        if (f16) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xf[2 * j]     = __half2float(__ushort_as_half((uint16_t) (xw[j] & 0xffffu)));
+                xf[2 * j + 1] = __half2float(__ushort_as_half((uint16_t) (xw[j] >> 16)));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xf[2 * j]     = inj908_bf2f((uint16_t) (xw[j] & 0xffffu));
+                xf[2 * j + 1] = inj908_bf2f((uint16_t) (xw[j] >> 16));
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const uint4 vw = *reinterpret_cast<const uint4*>(wi + (size_t) c * D + k);
+            const uint32_t ww[4] = {vw.x, vw.y, vw.z, vw.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[c] = fmaf(xf[2 * j],     inj908_bf2f((uint16_t) (ww[j] & 0xffffu)), acc[c]);
+                acc[c] = fmaf(xf[2 * j + 1], inj908_bf2f((uint16_t) (ww[j] >> 16)),     acc[c]);
+            }
+        }
+    }
+
+    __shared__ float sm[4][HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int off = 32; off > 0; off >>= 1) v += __shfl_down(v, off, 64);
+        if (lane == 0) sm[wave][c] = v;
+    }
+    __syncthreads();
+    if (tid < HC) {
+        inj[t * HC + tid] = sm[0][tid] + sm[1][tid] + sm[2][tid] + sm[3][tid];
+    }
+}
+
+// CDNA1 (gfx908) native BF16 MFMA fused hyper-connection down projection + SiLU:
+//   lo16[T, LR] = act16(SiLU((xn16[T, D] x wd[LR, D]^T) / HC)).
+// Replaces rocBLAS BF16 MT128x160x32 (only 32 blocks on 120 CUs -> 78 ms) + gr_silu with 128 blocks (64x64 tile),
+// 100% CU utilization, 0 BF16->FP16 conversion overhead, and software-pipelined uint4 global loads.
+using dn908_bf2 = short __attribute__((ext_vector_type(2)));
+using dn908_f4  = float __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ dn908_f4 dn908_mfma(dn908_bf2 a, dn908_bf2 b, dn908_f4 c) {
+#if defined(__gfx908__)
+    return __builtin_amdgcn_mfma_f32_16x16x8bf16(a, b, c, 0, 0, 0);
+#else
+    (void) a; (void) b; return c;
+#endif
+}
+constexpr int DN908_M = 64, DN908_N = 32, DN908_K = 64, DN908_LD = DN908_K + 4;
+__global__ void __launch_bounds__(256) gr_down_silu_gfx908_kernel(const uint16_t* __restrict__ xn16, int64_t ldx,
+                                                                  const uint16_t* __restrict__ wd,
+                                                                  uint16_t* __restrict__ lo16, int64_t T) {
+    __shared__ __align__(16) uint16_t sA[DN908_M][DN908_LD];
+    __shared__ __align__(16) uint16_t sB[DN908_N][DN908_LD];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, l16 = lane & 15, kg = lane >> 4;
+    const int wm = wave >> 1, wn = wave & 1;
+    // blockIdx.x = N tile (0..7), blockIdx.y = M tile (0..31): 256 blocks on 120 CUs (2 blocks/CU, tiny tail)
+    const int n0 = blockIdx.x * DN908_N;
+    const int64_t m0 = (int64_t) blockIdx.y * DN908_M;
+
+    const int rr = tid >> 3, q = tid & 7;   // 32 rows x 8 uint4s = 32 x 64 bf16s
+    const int64_t ta0 = (m0 + rr < T) ? (m0 + rr) : (T - 1);
+    const int64_t ta1 = (m0 + rr + 32 < T) ? (m0 + rr + 32) : (T - 1);
+    const uint16_t* a_src0 = xn16 + ta0 * ldx + 8 * q;
+    const uint16_t* a_src1 = xn16 + ta1 * ldx + 8 * q;
+    const uint16_t* b_src  = wd + (size_t) (n0 + rr) * D + 8 * q;
+
+    dn908_f4 acc[2];
+    acc[0] = dn908_f4{0.f, 0.f, 0.f, 0.f};
+    acc[1] = dn908_f4{0.f, 0.f, 0.f, 0.f};
+
+    uint4 va0 = *reinterpret_cast<const uint4*>(a_src0);
+    uint4 va1 = *reinterpret_cast<const uint4*>(a_src1);
+    uint4 vb  = *reinterpret_cast<const uint4*>(b_src);
+    for (int k0 = 0; k0 < D; k0 += DN908_K) {
+        *reinterpret_cast<uint2*>(&sA[rr][8 * q])          = make_uint2(va0.x, va0.y);
+        *reinterpret_cast<uint2*>(&sA[rr][8 * q + 4])      = make_uint2(va0.z, va0.w);
+        *reinterpret_cast<uint2*>(&sA[rr + 32][8 * q])     = make_uint2(va1.x, va1.y);
+        *reinterpret_cast<uint2*>(&sA[rr + 32][8 * q + 4]) = make_uint2(va1.z, va1.w);
+        *reinterpret_cast<uint2*>(&sB[rr][8 * q])          = make_uint2(vb.x, vb.y);
+        *reinterpret_cast<uint2*>(&sB[rr][8 * q + 4])      = make_uint2(vb.z, vb.w);
+        __syncthreads();
+
+        uint4 va0_n, va1_n, vb_n;
+        if (k0 + DN908_K < D) {
+            va0_n = *reinterpret_cast<const uint4*>(a_src0 + k0 + DN908_K);
+            va1_n = *reinterpret_cast<const uint4*>(a_src1 + k0 + DN908_K);
+            vb_n  = *reinterpret_cast<const uint4*>(b_src  + k0 + DN908_K);
+        }
+#pragma unroll
+        for (int ks = 0; ks < DN908_K; ks += 8) {
+            const uint32_t au0 = *reinterpret_cast<const uint32_t*>(&sA[wm * 32 + l16][ks + 2 * kg]);
+            const uint32_t au1 = *reinterpret_cast<const uint32_t*>(&sA[wm * 32 + 16 + l16][ks + 2 * kg]);
+            const uint32_t bu0 = *reinterpret_cast<const uint32_t*>(&sB[wn * 16 + l16][ks + 2 * kg]);
+            const dn908_bf2 a0 = __builtin_bit_cast(dn908_bf2, au0);
+            const dn908_bf2 a1 = __builtin_bit_cast(dn908_bf2, au1);
+            const dn908_bf2 b0 = __builtin_bit_cast(dn908_bf2, bu0);
+            acc[0] = dn908_mfma(a0, b0, acc[0]);
+            acc[1] = dn908_mfma(a1, b0, acc[1]);
+        }
+        if (k0 + DN908_K < D) {
+            va0 = va0_n;
+            va1 = va1_n;
+            vb  = vb_n;
+            __syncthreads();
+        }
+    }
+
+    const float inv_hc = 1.0f / (float) HC;
+    const int r = n0 + wn * 16 + l16;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int64_t t = m0 + wm * 32 + mi * 16 + 4 * kg + i;
+            if (t >= T) continue;
+            const float x = acc[mi][i] * inv_hc;
+            const float v = x / (1.0f + __expf(-x));
+            lo16[t * LR + r] = act16(v);
+        }
+    }
+}
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
@@ -4253,7 +4563,8 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+    const int64_t nwork = ((N & 3) == 0) ? (T * (N / 4)) : (T * N);
+    gr_mix_r_kernel<<<blocks_for(nwork), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                           mixed_h, mixed16_lo);
     check("gr_mix_r");
 }
@@ -4262,17 +4573,31 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 #if defined(__HIPCC__)
     // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
     static strata::core::PerDeviceFlag<> gfx11_dev;
+    static strata::core::PerDeviceFlag<> gfx908_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (T <= 0) return false;
     const bool gfx11 = gfx11_dev.get(dev, [](int d) {
         cudaDeviceProp p;
         return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     });
-    if (!gfx11 || T <= 0) return false;
-    gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-    check("gr_upmix");
-    return true;
+    if (gfx11) {
+        gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 512, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix");
+        return true;
+    }
+    const bool gfx908 = gfx908_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx908", 6) == 0;
+    });
+    if (gfx908 && (LR % UM908_K) == 0 && (N % UM908_D) == 0) {
+        gr_upmix_gfx908_kernel<<<dim3((unsigned) ((T + UM908_T - 1) / UM908_T), N / UM908_D), 512, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_upmix_gfx908");
+        return true;
+    }
+    return false;
 #else
     if (T <= 0 || (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R | (uintptr_t) rs | (uintptr_t) w_norm | (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0) return false;
     static strata::core::PerDeviceFlag<> ok_dev;
@@ -4298,6 +4623,46 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
     return true;
+#endif
+}
+bool gr_down_silu_gfx908(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream) {
+#if defined(__HIPCC__)
+    if (T <= 0 || (D % DN908_K) != 0 || (LR % DN908_N) != 0 || (ldx & 7) != 0 ||
+        (((uintptr_t) xn16 | (uintptr_t) wd) & 15u) != 0) return false;
+    static strata::core::PerDeviceFlag<> gfx908_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    const bool gfx908 = gfx908_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx908", 6) == 0;
+    });
+    if (!gfx908) return false;
+    gr_down_silu_gfx908_kernel<<<dim3(LR / DN908_N, (unsigned) ((T + DN908_M - 1) / DN908_M)), 256, 0, (cudaStream_t) stream>>>(
+        xn16, ldx, wd, lo16, T);
+    check("gr_down_silu_gfx908");
+    return true;
+#else
+    (void) xn16; (void) ldx; (void) wd; (void) lo16; (void) T; (void) stream;
+    return false;
+#endif
+}
+bool gr_inject_gfx908(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* inj, int64_t T, void* stream) {
+#if defined(__HIPCC__)
+    if (T <= 0 || (D & 7) != 0 || (ldx & 7) != 0) return false;
+    static strata::core::PerDeviceFlag<> gfx908_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    const bool gfx908 = gfx908_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx908", 6) == 0;
+    });
+    if (!gfx908) return false;
+    gr_inject_gfx908_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(xn16, ldx, w_inj, inj, T);
+    check("gr_inject_gfx908");
+    return true;
+#else
+    (void) xn16; (void) ldx; (void) w_inj; (void) inj; (void) T; (void) stream;
+    return false;
 #endif
 }
 bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R16, const float* rs, const float* w_norm,
@@ -4348,7 +4713,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
-#if !defined(__HIPCC__)
     if constexpr ((N & 3) == 0) {
         if (pf_fuse_combine_write_on() && T >= 64 && (eff_ldx & 3) == 0 &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
@@ -4361,7 +4725,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
             return;
         }
     }
-#endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo, eff_ldx,
                                                                                     f16img ? 1 : 0);
@@ -4370,11 +4733,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
                              int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps;
-    (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -4385,18 +4743,11 @@ bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_
         eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
     check("gr_write_norm_rs_inject");
     return true;
-#endif
 }
 bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx;
-    (void) f16img;
-    return false;
-#else
     if (T <= 0) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -4408,19 +4759,12 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
         eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     check("gr_combine_f32_write_norm_rs");
     return true;
-#endif
 }
 bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -4432,17 +4776,11 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
         eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
     check("gr_combine_f32_write_norm_rs_inject");
     return true;
-#endif
 }
 bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -4453,19 +4791,12 @@ bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t*
         eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     check("gr_combine_f16_write_norm_rs");
     return true;
-#endif
 }
 bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
-    (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-#else
     if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || f16img || xn16_lo != nullptr) return false;
     const int64_t eff_ldx = ldx ? ldx : D;
     if constexpr ((N & 3) != 0) return false;
@@ -4476,7 +4807,6 @@ bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const i
         eps, rs, xn16, nullptr, inj_next_out, eff_ldx, 0);
     check("gr_combine_f16_write_norm_rs_inject");
     return true;
-#endif
 }
 void gr_f32_to_r16(const float* R, uint16_t* R16, int64_t n, void* stream) {
 #if defined(__HIPCC__)

@@ -4787,7 +4787,7 @@ prompt_attn_mfma_gfx908_kernel(const float* __restrict__ q, QsaAttnPools p,
         }
     };
 
-    auto process = [&](const Chunk& cd) {
+    auto process = [&](Chunk& cd, bool has_next, int next_ci) {
         {
             uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][cell_l][v_half * 32]);
             dst[0] = make_uint2(cd.v[0].x, cd.v[0].y);
@@ -4849,6 +4849,11 @@ prompt_attn_mfma_gfx908_kernel(const float* __restrict__ q, QsaAttnPools p,
             }
         }
         __syncthreads();
+        // Software-pipeline next chunk's K/V HBM loads into dead `cd` registers before PV MFMAs execute.
+        if (has_next) {
+            const long long next_row = row_of(next_ci);
+            fetch(next_row, cd);
+        }
         {
             float vmax = S.vs[warp][cell_l];
 #pragma unroll
@@ -4888,12 +4893,12 @@ prompt_attn_mfma_gfx908_kernel(const float* __restrict__ q, QsaAttnPools p,
         }
     };
 
-    long long nrow = n_chunks > 0 ? row_of(0) : -1;
-    for (int ci = 0; ci < n_chunks; ++ci) {
+    if (n_chunks > 0) {
         Chunk d;
-        fetch(nrow, d);
-        if (ci + 1 < n_chunks) nrow = row_of(ci + 1);
-        process(d);
+        fetch(row_of(0), d);
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            process(d, ci + 1 < n_chunks, ci + 1);
+        }
     }
 
     float inv[4];
@@ -4954,7 +4959,7 @@ bool launch_mfma_gfx908(const float* q, const QsaAttnPools& pools, const int32_t
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     static const bool fast = [] {
         const char* e = std::getenv("STRATA_PA_FAST");
-        return e != nullptr && e[0] == '1';
+        return e == nullptr || e[0] != '0';
     }();
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;

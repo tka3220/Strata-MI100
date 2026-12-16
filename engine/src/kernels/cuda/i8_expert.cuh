@@ -491,12 +491,18 @@ __device__ __forceinline__ const uint32_t* i8_grid_src() {
 __host__ __device__ constexpr bool i8_gg_type(int t) { return i8_grid_words(t) > 512; }
 template <int T, int TM, bool GG = false>
 struct I8Smem {
+#if defined(STRATA_HIP_GFX906)
+    // MI100 (gfx908, 64 KB LDS/CU): single-buffer LDS cuts TM=4 from 51.2 KB -> 25.6 KB so 2 blocks/CU (8 waves/CU) run concurrently.
+    static constexpr int NB = 1;
+#else
+    static constexpr int NB = 2;
+#endif
     static constexpr int BM = 16 * TM;
     static constexpr int GW = GG ? 0 : (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int SZ_W = 64 * I8_LD, SZ_A = BM * I8_LD, SZ_R = 64 * I8_RS, SZ_D = BM * 4, SZ_S = i8_min_type(T) ? BM * 4 : 0;   // SZ_S: the activation sums of the minimum formats
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
-                         total = (o_s + 2 * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + NB * SZ_W, o_r = o_a + NB * SZ_A, o_d = o_r + NB * SZ_R, o_s = o_d + NB * SZ_D, o_src = o_s + NB * SZ_S,
+                         total = (o_s + NB * SZ_S + 3) / 4 * 4;   // (the source rows s_src: in the pad words of s_r, see i8_kernel)
     static constexpr size_t bytes = (size_t) total * 4;
 };
 
@@ -705,7 +711,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     __syncthreads();
     if (bisect == 7) return;
     for (int st = 0; st < ns; ++st) {
-        const int b = st & 1;
+        const int b = (SM::NB == 1) ? 0 : (st & 1);
         if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
         const uint32_t* const W = s_w + b * SM::SZ_W;
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
@@ -741,7 +747,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         } else {
 #if defined(__gfx908__)
         // CDNA1 (gfx908, MI100) wave64 MFMA v_mfma_i32_16x16x16i8:
-        // 4 waves x 16 weight rows = 64 weight rows; 2 MFMAs per 32-value sub-block per 16-entry slice (bit-identical to dp4a).
+        // Issue all TM slices' MFMAs back-to-back per sub-block to hide 16-cycle MFMA latency, then scale & accumulate.
         typedef int32_t i8_i32x4 __attribute__((ext_vector_type(4)));
         const int m_warp = tid >> 6, m_lane = tid & 63, m_idx = m_lane & 15, m_kg = m_lane >> 4;
         const int m_row = m_warp * 16 + m_idx;
@@ -753,33 +759,49 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             const float w_minv = __uint_as_float(rc.w);
             const int32_t w0 = (int32_t) W[m_row * I8_LD + blk * 8 + m_kg];
             const int32_t w1 = (int32_t) W[m_row * I8_LD + blk * 8 + 4 + m_kg];
+            if constexpr (i8_two_scales(T)) {
+                i8_i32x4 dp0[TM], dp1[TM];
 #pragma unroll
-            for (int j = 0; j < TM; ++j) {
-                if (16 * j >= nv) break;
-                const int arow_in = 16 * j + m_idx;
-                const int32_t a0 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + m_kg];
-                const int32_t a1 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + 4 + m_kg];
-                if constexpr (i8_two_scales(T)) {
-                    const i8_i32x4 dp0 = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
-                    const i8_i32x4 dp1 = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, z4, 0, 0, 0);
+                for (int j = 0; j < TM; ++j) {
+                    if (16 * j < nv) {
+                        const int arow_in = 16 * j + m_idx;
+                        const int32_t a0 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + m_kg];
+                        const int32_t a1 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + 4 + m_kg];
+                        dp0[j] = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
+                        dp1[j] = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, z4, 0, 0, 0);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+                    if (16 * j >= nv) break;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int arow = 16 * j + m_kg * 4 + i;
-                        const int t = __mul24(dp1[i], (int) rc.y) + __mul24(dp0[i], (int) rc.x);
+                        const int t = __mul24(dp1[j][i], (int) rc.y) + __mul24(dp0[j][i], (int) rc.x);
                         acc[j][i] = fmaf((float) t, w_base * Db[arow * 4 + blk], acc[j][i]);
                         if constexpr (i8_min_type(T)) acc[j][i] = fmaf(w_minv, Sb[arow * 4 + blk], acc[j][i]);
                     }
-                } else {
-                    i8_i32x4 dp = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
-                    dp = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, dp, 0, 0, 0);
+                }
+            } else {
+                i8_i32x4 dp[TM];
+                const float w_sc = i8_unit_scale(T) ? w_base : w_base * (float) (int) rc.x;
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+                    if (16 * j < nv) {
+                        const int arow_in = 16 * j + m_idx;
+                        const int32_t a0 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + m_kg];
+                        const int32_t a1 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + 4 + m_kg];
+                        i8_i32x4 d = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
+                        dp[j] = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, d, 0, 0, 0);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < TM; ++j) {
+                    if (16 * j >= nv) break;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int arow = 16 * j + m_kg * 4 + i;
-                        int t;
-                        if constexpr (i8_unit_scale(T)) t = dp[i];
-                        else if constexpr (i8_wide_scale(T)) t = dp[i] * (int) rc.x;
-                        else t = __mul24(dp[i], (int) rc.x);
-                        acc[j][i] = fmaf((float) t, w_base * Db[arow * 4 + blk], acc[j][i]);
+                        acc[j][i] = fmaf((float) dp[j][i], w_sc * Db[arow * 4 + blk], acc[j][i]);
                         if constexpr (i8_min_type(T)) acc[j][i] = fmaf(w_minv, Sb[arow * 4 + blk], acc[j][i]);
                     }
                 }
@@ -832,7 +854,11 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
         }
 #endif
         }
-        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
+        if (st + 1 < ns) {
+            if constexpr (SM::NB == 1) __syncthreads();
+            store_w((SM::NB == 1) ? 0 : (b ^ 1), st + 1, wraw);
+            store_a((SM::NB == 1) ? 0 : (b ^ 1), ar);
+        }
         __syncthreads();
     }
 
@@ -884,7 +910,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
     } else
 #if defined(__gfx908__)
     if constexpr (GU) {
-        static_assert(BM * 64 <= 2 * SM::SZ_W, "gfx908 i8_kernel MFMA GU epilogue requires BM*64 <= 2*SZ_W");
+        static_assert(BM * 64 <= SM::NB * (SM::SZ_W + SM::SZ_A), "gfx908 i8_kernel MFMA GU epilogue requires BM*64 <= NB*(SZ_W+SZ_A)");
         const int m_warp = tid >> 6, m_lane = tid & 63, m_idx = m_lane & 15, m_kg = m_lane >> 4;
         const int m_row = m_warp * 16 + m_idx;
         float* const ex = (float*) s_w;

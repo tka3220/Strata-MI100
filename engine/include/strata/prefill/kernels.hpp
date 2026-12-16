@@ -29,6 +29,10 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+/// CDNA1 (gfx908): exact FP32 HC inject projection (inj[T, HC] = xn16[T, D] x w_inj[HC, D]^T).
+/// Replaces the 50 ms padded BF16 rocBLAS GEMM (MT128x96x64 on N=4) with a ~6.5 ms coalesced kernel.
+bool gr_inject_gfx908(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* inj, int64_t T, void* stream);
+bool gr_down_silu_gfx908(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
