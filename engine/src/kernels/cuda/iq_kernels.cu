@@ -1856,7 +1856,8 @@ template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_do
             r.sc[i] = scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+            const uint32_t q6_u = (uint32_t) (vil | vih);
+            r.vi[i] = (int) ((q6_u + 0x60606060u) ^ 0x80808080u);
         }
         r.d = __half2float(bq6_K->d);
         return r;
