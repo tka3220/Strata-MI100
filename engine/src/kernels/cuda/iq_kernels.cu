@@ -7715,13 +7715,17 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 }
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
-#ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)   // qwen4-opt / MI100 gfx908: Q4_K (type 12) as the down type
+#if defined(STRATA_Q4_OPT)
 #if defined(__HIPCC__)
     static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
     // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo)
     const bool q4_d12_ok = strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt);
 #else
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
+#endif
+#else
+    const bool q4_d12_ok = true;
 #endif
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
@@ -7843,8 +7847,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
-#ifdef STRATA_Q4_OPT
-    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // qwen4-opt: Q4_K down
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // qwen4-opt / MI100 gfx908: Q4_K down
 #endif
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);

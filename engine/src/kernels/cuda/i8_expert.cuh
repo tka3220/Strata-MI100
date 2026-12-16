@@ -59,7 +59,7 @@ __host__ __device__ constexpr bool i8_unit_scale(int t) { return t == 20 || t ==
 __host__ __device__ constexpr bool i8_wide_scale(int t) { return t == 23; }   // scale -32..31: |sum x scale| can pass 2^23, plain 32-bit multiply
 __host__ __device__ constexpr bool i8_sign_type(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; }
 __host__ __device__ constexpr bool i8_gu_type(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 12 || t == 13 || t == 14 || t == 8; }   // (42: the Q2_0 pack gate/up; 8: Q8_0 gate/up of the Qwen3.6 Q8_0 set and the one Q8_0 layer of UD-Q6_K_XL)
-#ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K down (type 12, UD-IQ4_XS / UD-IQ4_NL of Qwen4-35B-A3B) in the q4_lite build only
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)   // qwen4-opt / MI100 gfx908: Q4_K down (type 12)
 __host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
 #else
 __host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
@@ -739,6 +739,53 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                 }
             }
         } else {
+#if defined(__gfx908__)
+        // CDNA1 (gfx908, MI100) wave64 MFMA v_mfma_i32_16x16x16i8:
+        // 4 waves x 16 weight rows = 64 weight rows; 2 MFMAs per 32-value sub-block per 16-entry slice (bit-identical to dp4a).
+        typedef int32_t i8_i32x4 __attribute__((ext_vector_type(4)));
+        const int m_warp = tid >> 6, m_lane = tid & 63, m_idx = m_lane & 15, m_kg = m_lane >> 4;
+        const int m_row = m_warp * 16 + m_idx;
+        const i8_i32x4 z4 = {0, 0, 0, 0};
+        I8_PRAGMA_UNROLL(I8_BLK_UNROLL)
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint4 rc = *(const uint4*) (Rb + m_row * I8_RS + blk * 4);
+            const float w_base = __uint_as_float(rc.z);
+            const float w_minv = __uint_as_float(rc.w);
+            const int32_t w0 = (int32_t) W[m_row * I8_LD + blk * 8 + m_kg];
+            const int32_t w1 = (int32_t) W[m_row * I8_LD + blk * 8 + 4 + m_kg];
+#pragma unroll
+            for (int j = 0; j < TM; ++j) {
+                if (16 * j >= nv) break;
+                const int arow_in = 16 * j + m_idx;
+                const int32_t a0 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + m_kg];
+                const int32_t a1 = (int32_t) Ab[arow_in * I8_LD + blk * 8 + 4 + m_kg];
+                if constexpr (i8_two_scales(T)) {
+                    const i8_i32x4 dp0 = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
+                    const i8_i32x4 dp1 = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, z4, 0, 0, 0);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int arow = 16 * j + m_kg * 4 + i;
+                        const int t = __mul24(dp1[i], (int) rc.y) + __mul24(dp0[i], (int) rc.x);
+                        acc[j][i] = fmaf((float) t, w_base * Db[arow * 4 + blk], acc[j][i]);
+                        if constexpr (i8_min_type(T)) acc[j][i] = fmaf(w_minv, Sb[arow * 4 + blk], acc[j][i]);
+                    }
+                } else {
+                    i8_i32x4 dp = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w0, z4, 0, 0, 0);
+                    dp = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w1, dp, 0, 0, 0);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int arow = 16 * j + m_kg * 4 + i;
+                        int t;
+                        if constexpr (i8_unit_scale(T)) t = dp[i];
+                        else if constexpr (i8_wide_scale(T)) t = dp[i] * (int) rc.x;
+                        else t = __mul24(dp[i], (int) rc.x);
+                        acc[j][i] = fmaf((float) t, w_base * Db[arow * 4 + blk], acc[j][i]);
+                        if constexpr (i8_min_type(T)) acc[j][i] = fmaf(w_minv, Sb[arow * 4 + blk], acc[j][i]);
+                    }
+                }
+            }
+        }
+#else
         I8_PRAGMA_UNROLL(I8_BLK_UNROLL)
         for (int blk = 0; blk < 4; ++blk) {
             uint4 rc[4], wv[4][2];
@@ -783,6 +830,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
                 }
             }
         }
+#endif
         }
         if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ar); }
         __syncthreads();
@@ -834,6 +882,53 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             }
         }
     } else
+#if defined(__gfx908__)
+    if constexpr (GU) {
+        static_assert(BM * 64 <= 2 * SM::SZ_W, "gfx908 i8_kernel MFMA GU epilogue requires BM*64 <= 2*SZ_W");
+        const int m_warp = tid >> 6, m_lane = tid & 63, m_idx = m_lane & 15, m_kg = m_lane >> 4;
+        const int m_row = m_warp * 16 + m_idx;
+        float* const ex = (float*) s_w;
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            if (16 * j >= nv) break;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ex[(16 * j + m_kg * 4 + i) * 64 + m_row] = acc[j][i];
+        }
+        __syncthreads();
+        const int nb = (int) (L.n_ff / 32);
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            if (16 * j >= nv) break;
+            const int e = e_lo + ty + 16 * j;
+            const float* row_p = ex + (16 * j + ty) * 64;
+            const float g0 = row_p[tx], g1 = row_p[tx + 16];
+            const float h0 = (g0 / (1.0f + __expf(-g0))) * row_p[32 + tx];
+            const float h1 = (g1 / (1.0f + __expf(-g1))) * row_p[32 + tx + 16];
+            float amax = fmaxf(fabsf(h0), fabsf(h1));
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 64));
+            if (e < e_hi) {
+                const float d_inv = 127.0f / amax;
+                block_q8_1* hb = hq + (size_t) e * nb + blockIdx.y;
+                hb->qs[tx] = i8_code(h0, d_inv, amax);
+                hb->qs[tx + 16] = i8_code(h1, d_inv, amax);
+                if (tx == 0) i8_put_scale(hb, amax, d_inv);
+            }
+        }
+    } else {
+        const int m_warp = tid >> 6, m_lane = tid & 63, m_idx = m_lane & 15, m_kg = m_lane >> 4;
+        const int m_row = m_warp * 16 + m_idx;
+#pragma unroll
+        for (int j = 0; j < TM; ++j) {
+            if (16 * j >= nv) break;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int e = e_lo + 16 * j + m_kg * 4 + i;
+                if (e < e_hi) out[(size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 64 + m_row] = acc[j][i];
+            }
+        }
+    }
+#else
     if constexpr (GU) {
         // thread rows i = 0, 1: gate features tx, tx + 16 of the tile; i = 2, 3: the up rows of the same features
         const int nb = (int) (L.n_ff / 32);
@@ -866,6 +961,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
             }
         }
     }
+#endif
 }
 
 // ---------------------------------------------------------------- variant B (tile code 8): 128 weight rows x 128 entries, 4 rows x 16 entries per thread
@@ -1239,7 +1335,7 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
     const size_t a = gu == 16 ? i8_sm<16>(tm, gg) : gu == 17 ? i8_sm<17>(tm, gg) : gu == 18 ? i8_sm<18>(tm, gg) : gu == 21 ? i8_sm<21>(tm, gg) : gu == 23 ? i8_sm<23>(tm, gg) :
                      gu == 19 ? i8_sm<19>(tm, gg) : gu == 29 ? i8_sm<29>(tm, gg) : gu == 42 ? i8_sm<42>(tm, gg) : gu == 12 ? i8_sm<12>(tm, gg) : gu == 13 ? i8_sm<13>(tm, gg) : gu == 14 ? i8_sm<14>(tm, gg) :
                      gu == 8 ? i8_sm<8>(tm, gg) : i8_sm<22>(tm, gg);
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
     const size_t b = dt == 20 ? i8_sm<20>(tm, gg) : dt == 6 ? i8_sm<6>(tm, gg) : dt == 8 ? i8_sm<8>(tm, gg) : dt == 7 ? i8_sm<7>(tm, gg) : dt == 12 ? i8_sm<12>(tm, gg) : dt == 13 ? i8_sm<13>(tm, gg) :
                      dt == 14 ? i8_sm<14>(tm, gg) : i8_sm<42>(tm, gg);
 #else
