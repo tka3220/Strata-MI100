@@ -4644,6 +4644,350 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
+// ---- CDNA1 (gfx908, MI100) wave64 MFMA int8-KV prompt attention (v_mfma_f32_16x16x16f16) ----
+// 4 waves of 64 threads (256 threads/block): wave w owns dims [64w, 64w+64) (one int8 scale group).
+// Fragment layout for v_mfma_f32_16x16x16f16 (wave64, col = lane & 15, kg = lane >> 4):
+//   A (16x16): lane holds A[col][kg*4 + 0..3]
+//   B (16x16): lane holds B[kg*4 + 0..3][col]
+//   C/D (16x16): lane holds D[kg*4 + 0..3][col]
+// LDS = ~18 KB per block -> 3 blocks/CU (12 waves/CU) on MI100.
+typedef _Float16 mfma_h4 __attribute__((ext_vector_type(4)));
+typedef float mfma_f4 __attribute__((ext_vector_type(4)));
+constexpr int MFMA_PA_THREADS = 256;
+constexpr int MCH = 32;
+constexpr int MVS = 72;
+
+struct alignas(16) SmemMFMA {
+    float part[4][G][MCH + 1];
+    float p[G][MCH + 1];
+    float vs[4][MCH];
+    int valid[MCH];
+    uint8_t v[4][MCH][MVS];
+    float qmax[4];
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+};
+
+__device__ __forceinline__ mfma_h4 mfma_i8_to_h4(uint32_t x) {
+    mfma_h4 h;
+    h[0] = (_Float16) (int) (int8_t) (x & 0xFFu);
+    h[1] = (_Float16) (int) (int8_t) ((x >> 8) & 0xFFu);
+    h[2] = (_Float16) (int) (int8_t) ((x >> 16) & 0xFFu);
+    h[3] = (_Float16) (int) (int8_t) ((x >> 24) & 0xFFu);
+    return h;
+}
+
+__device__ __forceinline__ long long shfl_i64_w64(long long v, int src_lane) {
+    const int lo = __shfl((int) (uint32_t) v, src_lane, 64);
+    const int hi = __shfl((int) (uint32_t) ((uint64_t) v >> 32), src_lane, 64);
+    return (long long) (((uint64_t) (uint32_t) hi << 32) | (uint32_t) lo);
+}
+
+template <bool SPLIT, bool GATE>
+__global__ void __launch_bounds__(MFMA_PA_THREADS, 3)
+prompt_attn_mfma_gfx908_kernel(const float* __restrict__ q, QsaAttnPools p,
+                               const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                               int n_kv_heads, int page_size, float scale_log2,
+                               float* __restrict__ attn, int cap,
+                               const float* __restrict__ qf = nullptr,
+                               uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
+#if defined(__gfx908__)
+    __shared__ SmemMFMA S;
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int t = threadIdx.x, lane = t & 63, warp = t >> 6;
+    const int col = lane & 15, kg = lane >> 4;
+    const int cell_l = lane & 31, v_half = lane >> 5;
+    const int dim0 = warp * 64;
+
+    float qm = 0.0f;
+    for (int i = t; i < G * HD; i += MFMA_PA_THREADS) qm = fmaxf(qm, fabsf(q[i]));
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor(qm, o, 64));
+    if (lane == 0) S.qmax[warp] = qm;
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
+
+    mfma_h4 qh[4];
+    mfma_h4 ql[SPLIT ? 4 : 1];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        if (col < G) {
+            const float4 a = *reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16 + kg * 4);
+            const float xs[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float v = xs[i] * qup;
+                const _Float16 hi = (_Float16) v;
+                qh[kk][i] = hi;
+                if constexpr (SPLIT) ql[kk][i] = (_Float16) (v - (float) hi);
+            }
+        } else {
+            qh[kk] = mfma_h4{(_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f};
+            if constexpr (SPLIT) ql[kk] = mfma_h4{(_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f};
+        }
+    }
+
+    mfma_f4 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = mfma_f4{0.f, 0.f, 0.f, 0.f};
+
+    const int n_chunks = (n + MCH - 1) / MCH;
+    auto row_of = [&](int ci) -> long long {
+        const int c0 = ci * MCH;
+        long long r = -1;
+        if (c0 + cell_l < n) {
+            const int cell = __ldg(ids + c0 + cell_l);
+            const long long page = (long long) __ldg(p.page_table + cell / page_size);
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        return r;
+    };
+
+    struct Chunk {
+        long long row;
+        uint4 v[2];
+        float vsc, ksc[2];
+        uint32_t kx[2][4];
+    };
+    auto fetch = [&](long long row, Chunk& d) {
+        d.row = row;
+        d.v[0] = d.v[1] = make_uint4(0, 0, 0, 0);
+        d.vsc = 0.0f;
+        if (row >= 0) {
+            const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0 + v_half * 32);
+            d.v[0] = __ldg(src);
+            d.v[1] = __ldg(src + 1);
+            if (v_half == 0)
+                d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const long long rr = shfl_i64_w64(row, nt * 16 + col);
+            d.ksc[nt] = 0.0f;
+            if (rr >= 0)
+                d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                d.kx[nt][kk] = 0u;
+                if (rr >= 0) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q + rr * HD + dim0 + kk * 16 + kg * 4);
+                    d.kx[nt][kk] = __ldg(src);
+                }
+            }
+        }
+    };
+
+    auto process = [&](const Chunk& cd) {
+        {
+            uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][cell_l][v_half * 32]);
+            dst[0] = make_uint2(cd.v[0].x, cd.v[0].y);
+            dst[1] = make_uint2(cd.v[0].z, cd.v[0].w);
+            dst[2] = make_uint2(cd.v[1].x, cd.v[1].y);
+            dst[3] = make_uint2(cd.v[1].z, cd.v[1].w);
+            if (v_half == 0) {
+                S.vs[warp][cell_l] = cd.vsc;
+                if (warp == 0) S.valid[cell_l] = cd.row >= 0;
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            mfma_f4 s = mfma_f4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const mfma_h4 b = mfma_i8_to_h4(cd.kx[nt][kk]);
+                s = __builtin_amdgcn_mfma_f32_16x16x16f16(qh[kk], b, s, 0, 0, 0);
+                if constexpr (SPLIT) s = __builtin_amdgcn_mfma_f32_16x16x16f16(ql[kk], b, s, 0, 0, 0);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) asm volatile("" : "+v"(s[i]));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = kg * 4 + i;
+                if (row < G) S.part[warp][row][nt * 16 + col] = s[i] * cd.ksc[nt];
+            }
+        }
+        __syncthreads();
+        if (t < G * 8) {
+            const int r = t >> 3, sub = t & 7;
+            float x[4], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = sub * 4 + j;
+                x[j] = S.valid[c]
+                    ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
+                    : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 64));
+            const float m_old = S.mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                S.p[r][sub * 4 + j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor(sum, o, 64);
+            if (sub == 0) {
+                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                S.alpha[r] = a;
+                S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+        {
+            float vmax = S.vs[warp][cell_l];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor(vmax, o, 64));
+            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
+            mfma_f4 tmp[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) tmp[j] = mfma_f4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int cb = ks * 16 + kg * 4;
+                mfma_h4 ah, al;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float pv = (col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
+                    const _Float16 hi = (_Float16) pv;
+                    ah[i] = hi;
+                    if constexpr (SPLIT) al[i] = (_Float16) (pv - (float) hi);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = j * 16 + col;
+                    mfma_h4 b;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
+                    tmp[j] = __builtin_amdgcn_mfma_f32_16x16x16f16(ah, b, tmp[j], 0, 0, 0);
+                    if constexpr (SPLIT) tmp[j] = __builtin_amdgcn_mfma_f32_16x16x16f16(al, b, tmp[j], 0, 0, 0);
+                }
+            }
+            float a[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = S.alpha[kg * 4 + i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[j][i] = fmaf(acc[j][i], a[i], tmp[j][i] * vdown);
+        }
+    };
+
+    long long nrow = n_chunks > 0 ? row_of(0) : -1;
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        Chunk d;
+        fetch(nrow, d);
+        if (ci + 1 < n_chunks) nrow = row_of(ci + 1);
+        process(d);
+    }
+
+    float inv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float l = S.lsum[kg * 4 + i];
+        inv[i] = l > 0.0f ? 1.0f / l : 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = kg * 4 + i;
+            if (row < G) {
+                if constexpr (GATE) {
+                    const int h = kvh * G + row, d = dim0 + j * 16 + col;
+                    const float a = acc[j][i] * inv[i];
+                    o16[(size_t) qi * ld16 + (size_t) h * HD + d] =
+                        __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-qf[(size_t) qi * n_head * 2 * HD + (size_t) h * 2 * HD + HD + d])))));
+                } else {
+                    attn[(size_t) row * HD + dim0 + j * 16 + col] = acc[j][i] * inv[i];
+                }
+            }
+        }
+#else
+    __builtin_trap();
+#endif
+}
+
+std::atomic<bool> g_mfma_pa_failed{false};
+
+bool hip_mfma_gfx908_usable(int64_t n_q, int64_t cap) {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_HIP_MFMA_PA");
+        if (e != nullptr && e[0] == '0') return 0;
+        return 1;
+    }();
+    if (mode == 0 || g_mfma_pa_failed.load(std::memory_order_relaxed)) return false;
+    static const int64_t min_q = [] {
+        const char* e = std::getenv("STRATA_HIP_MFMA_PA_MIN_Q");
+        return e ? (int64_t) std::atoll(e) : (int64_t) 16;
+    }();
+    if (n_q < min_q || cap <= 0) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
+    static int is908[64] = {};
+    if (is908[dev] == 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        is908[dev] = std::strncmp(prop.gcnArchName, "gfx908", 6) == 0 ? 1 : 2;
+    }
+    return is908[dev] == 1;
+}
+
+bool launch_mfma_gfx908(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                        const float* gate_qf = nullptr, uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    static const bool fast = [] {
+        const char* e = std::getenv("STRATA_PA_FAST");
+        return e != nullptr && e[0] == '1';
+    }();
+    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+        const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
+        const float* qq = q + q0 * s.n_head * HD;
+        const int32_t* idq = ids + q0 * cap;
+        const int32_t* stq = steps + q0 * kStepCount;
+        if (gate_qf != nullptr) {
+            const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
+            uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
+            if (fast)
+                prompt_attn_mfma_gfx908_kernel<false, true><<<grid, MFMA_PA_THREADS, 0, st>>>(
+                    qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+            else
+                prompt_attn_mfma_gfx908_kernel<true, true><<<grid, MFMA_PA_THREADS, 0, st>>>(
+                    qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
+        } else if (fast) {
+            prompt_attn_mfma_gfx908_kernel<false, false><<<grid, MFMA_PA_THREADS, 0, st>>>(
+                qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+        } else {
+            prompt_attn_mfma_gfx908_kernel<true, false><<<grid, MFMA_PA_THREADS, 0, st>>>(
+                qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_batch (mfma_gfx908): %s; falling back\n", cudaGetErrorString(e));
+        g_mfma_pa_failed.store(true);
+        return false;
+    }
+    return true;
+}
+
 // STRATA_HALO_Q4 fast form (Strix Halo gfx1151 only): Wave32 WMMA prompt attention for fp16 (KV_MODE=0), q4_0 (KV_MODE=2),
 // and k8v4 (KV_MODE=3) KV pools so --kv fp16/q4_0/k8v4 do not fall back to the 32-query decode-kernel loop.
 // Unused when STRATA_HALO_Q4 is off, in EXACT=1 mode, or on any non-Strix device.
@@ -5205,6 +5549,12 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#elif defined(__HIPCC__) && defined(STRATA_HIP_GFX906)
+    if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+        cap > 0 && ids && steps && pools.page_table && hip_mfma_gfx908_usable(n_q, cap))
+        return launch_mfma_gfx908(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #elif !defined(__HIPCC__)
     if constexpr (G == 8) {
         if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
@@ -5243,6 +5593,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // keeps the old kernel.
         // #371: the compute capability with its minor - sm_70 (V100) has no m16n8k8 (the kernels trap below sm_75)
 #if defined(STRATA_HIP_GFX906)
+        if (s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table &&
+            !qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+            pools.k_q4 == nullptr && pools.v_q4 == nullptr && hip_mfma_gfx908_usable(n_q, cap))
+            return launch_mfma_gfx908(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
         return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #endif
         static int cc[64] = {};
