@@ -384,6 +384,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         auto accum_expert = [&](int e) {
             const float we = s_w[e];
             const int64_t r = s_row[e];
+            if (r < 0) return;
             if constexpr (DM16) {
                 const uint2* dm2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(dm_ptr) + r * N);
 #pragma unroll
@@ -727,6 +728,7 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
         for (int e = 0; e < KU; ++e) {
             const float we = s_w[e];
             const int64_t r = s_row[e];
+            if (r < 0) continue;
             if constexpr (DM16) {
                 const uint2* dm2 = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(dm_ptr) + r * N);
 #pragma unroll
@@ -3610,7 +3612,7 @@ static bool gdn_norm_warp_ok() {
 // ---------------------------------------------------------------- MoE
 template <int REG>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, float prune_th, int prune_min_k) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -3652,7 +3654,23 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         if (rank == lane) { selected = best; sel_id = ex; }
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < KU) {
+    if (prune_th > 0.0f) {
+        const float w = (lane < KU) ? (selected / selected_sum) : 0.0f;
+        float pref = w;
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            const float up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        const float cum_excl = pref - w;
+        const bool keep = (lane < KU) && (lane < prune_min_k || cum_excl < prune_th);
+        const float kw = keep ? w : 0.0f;
+        const float ksum = fmaxf(warp_sum(kw), 6.103515625e-5f);
+        if (lane < KU) {
+            ids[t * KU + lane] = keep ? sel_id : -1;
+            wout[t * KU + lane] = keep ? (kw / ksum) : 0.0f;
+        }
+    } else if (lane < KU) {
         ids[t * KU + lane] = sel_id;
         wout[t * KU + lane] = selected / selected_sum;
     }
@@ -3741,6 +3759,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
 #pragma unroll
     for (int k = 0; k < KU; ++k) {
         const int64_t r = slot[t * KU + k];
+        if (r < 0) continue;
         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];   // the product scale_down_rows stored
         s = fmaf(w[t * KU + k], v, s);
     }
@@ -3763,6 +3782,10 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     for (int k = 0; k < KU; ++k) {
         ww[k] = w[t * KU + k];
         const int64_t r = slot[t * KU + k];
+        if (r < 0) {
+            v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            continue;
+        }
         v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
         if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
             const float sd = row_sd[r];
@@ -3793,7 +3816,7 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     for (int k = 0; k < KU; ++k) {
         ww[k] = w[t * KU + k];
         const int64_t r = slot[t * KU + k];
-        raw[k] = *reinterpret_cast<const uint2*>(Dm + r * N + d);
+        raw[k] = (r < 0) ? make_uint2(0u, 0u) : *reinterpret_cast<const uint2*>(Dm + r * N + d);
     }
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
@@ -5635,10 +5658,27 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
                         stream, 0, /*with_out=*/false);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+    static const float prune_th = [] {
+        const char* v = std::getenv("STRATA_MOE_PRUNE_TH");
+        if (!v || !v[0]) return 0.0f;
+        float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f < 1.0f) ? f : 0.0f;
+    }();
+    static const int prune_min_k = [] {
+        const char* v = std::getenv("STRATA_MOE_PRUNE_MIN_K");
+        int k = (v && v[0]) ? std::atoi(v) : 4;
+        return k < 1 ? 1 : (k > KU ? KU : k);
+    }();
+    static const bool logged = [&] {
+        if (prune_th > 0.0f)
+            std::fprintf(stderr, "strata: prefill dynamic MoE top-k pruning ON (th=%.3f, min_k=%d)\n", prune_th, prune_min_k);
+        return true;
+    }();
+    (void) logged;
     if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, prune_th, prune_min_k);
     else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, prune_th, prune_min_k);
     else
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
     check("route");

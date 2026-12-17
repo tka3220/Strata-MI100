@@ -61,9 +61,11 @@ __global__ void combine(const float* parts_, const float* weights_,
     if (ZADD) p0 = 0.0f + p0;
     float sum = p0 * weights[0];
     for (int expert = 1; expert < k; ++expert) {
+        const float w = weights[expert];
+        if (w == 0.0f) continue;
         float p = parts[int64_t(expert) * n_embd + col];
         if (ZADD) p = 0.0f + p;
-        sum += p * weights[expert];
+        sum += p * w;
     }
     if constexpr (GATED) {
         // contraction off in this block only: the product is rounded on its own (scale_rows' store), then added
@@ -112,6 +114,7 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
+        if (w == 0.0f) continue;
         float4 p = parts4[int64_t(expert) * n4 + c4];
         if constexpr (ZADD) {
             p.x = 0.0f + p.x;
@@ -191,6 +194,7 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
+        if (w == 0.0f) continue;
         float4 p = parts4[int64_t(expert) * n4 + c4];
         if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
         sum.x = fmaf(p.x, w, sum.x);

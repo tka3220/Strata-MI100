@@ -3115,7 +3115,8 @@ __device__ __forceinline__ int hip_dpp_quad_i32(int v) {
 // 32-lane sub-wave top-8 over 256 experts (2 float4s/lane, native ds_swizzle + DPP, all 16 tokens in 1 pass).
 __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ logits,
                                                        int32_t* __restrict__ ids,
-                                                       float* __restrict__ weights) {
+                                                       float* __restrict__ weights,
+                                                       float prune_th, int prune_min_k) {
     const int lane = (int) threadIdx.x;   // 0..31
     const float4 v0 = *reinterpret_cast<const float4*>(logits + lane * 4);
     const float4 v1 = *reinterpret_cast<const float4*>(logits + 128 + lane * 4);
@@ -3201,6 +3202,29 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
     selected_sum += hip_dpp_quad_f32<0x4e>(selected_sum);
     selected_sum += hip_swz_xor_f32<4>(selected_sum);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
+    if (prune_th > 0.0f) {
+        const float w = (lane < 8) ? (w_raw / selected_sum) : 0.0f;
+        float pref = w;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const float up = __shfl_up(pref, d, 32);
+            if (lane >= d) pref += up;
+        }
+        const float cum_excl = pref - w;
+        const bool keep = (lane < 8) && (lane < prune_min_k || cum_excl < prune_th);
+        const float kw = keep ? w : 0.0f;
+        float ksum = kw;
+        ksum += hip_dpp_quad_f32<0xb1>(ksum);
+        ksum += hip_dpp_quad_f32<0x4e>(ksum);
+        ksum += hip_swz_xor_f32<4>(ksum);
+        ksum = fmaxf(ksum, 6.103515625e-5f);
+        if (lane < 8) {
+            sel_eid = keep ? sel_eid : -1;
+            ids[lane] = sel_eid;
+            weights[lane] = keep ? (kw / ksum) : 0.0f;
+        }
+        return sel_eid;
+    }
     if (lane < 8) {
         ids[lane] = sel_eid;
         weights[lane] = w_raw / selected_sum;
@@ -3212,7 +3236,8 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
     const int32_t* __restrict__ res, const uint8_t* cache_base,
     const unsigned long long* __restrict__ slot_off, long long blob,
-    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err) {
+    int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err,
+    float prune_th, int prune_min_k) {
     __shared__ int32_t s_ids[512];
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_grp_start[256];
@@ -3229,7 +3254,8 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     if (tid == 0) s_err = 0;
 
     for (int tk = warp; tk < n_tok; tk += 16) {
-        const int32_t sel_eid = topk_256x8_hip_w32(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u);
+        const int32_t sel_eid = topk_256x8_hip_w32(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u,
+                                                   prune_th, prune_min_k);
         if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
     }
     __syncthreads();
@@ -3239,9 +3265,11 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     int32_t rank_in_grp = 0;
     if (tid < n) {
         eid = s_ids[tid];
-        const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
-        else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+        if (eid >= 0) {
+            const int32_t slot = (eid < 256) ? res[eid] : -1;
+            if (slot < 0) s_err = 1;
+            else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+        }
     }
     __syncthreads();
     if (s_err != 0) {
@@ -3287,10 +3315,11 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
         s_bin_ent_base[tid] = excl >> 16;
         if (tid == 63) {
             const int n_grp = b_pref & 0xffff;
-            start[n_grp] = n;
-            start2[0] = n;
+            const int n_active = b_pref >> 16;
+            start[n_grp] = n_active;
+            start2[0] = n_active;
             counts[0] = n_grp;
-            counts[1] = n;
+            counts[1] = n_active;
             counts[2] = 0;
         }
     }
@@ -3306,7 +3335,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     }
     __syncthreads();
 
-    if (tid < n) {
+    if (tid < n && eid >= 0) {
         const int out_idx = s_grp_start[eid] + rank_in_grp;
         dst[out_idx] = tid;
         tok[out_idx] = tid >> 3;
@@ -4613,8 +4642,26 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
+    static const float prune_th = [] {
+        const char* v = std::getenv("STRATA_MOE_PRUNE_TH");
+        if (!v || !v[0]) return 0.0f;
+        float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f < 1.0f) ? f : 0.0f;
+    }();
+    static const int prune_min_k = [] {
+        const char* v = std::getenv("STRATA_MOE_PRUNE_MIN_K");
+        int k = (v && v[0]) ? std::atoi(v) : 4;
+        return k < 1 ? 1 : (k > 8 ? 8 : k);
+    }();
+    static const bool logged = [&] {
+        if (prune_th > 0.0f)
+            std::fprintf(stderr, "strata: decode dynamic MoE top-k pruning ON (th=%.3f, min_k=%d)\n", prune_th, prune_min_k);
+        return true;
+    }();
+    (void) logged;
     route_and_plan_256x8_hip_w64_kernel<<<dim3(1), dim3(32, 16), 0, (cudaStream_t) stream>>>(
-        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
+        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err,
+        prune_th, prune_min_k);
     check("route_and_plan_256x8_hip");
 }
 #else

@@ -7793,7 +7793,10 @@ __global__ void i8_group_scatter_kernel(const int32_t* __restrict__ ids, int64_t
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];
-    if ((unsigned) e >= (unsigned) n_expert) return;
+    if ((unsigned) e >= (unsigned) n_expert) {
+        slot_dev[i] = -1;
+        return;
+    }
     const int32_t p = atomicAdd(&cursor[e], 1);
     slot_dev[i] = p;
     src_dev[p] = (int32_t) (i / k);
