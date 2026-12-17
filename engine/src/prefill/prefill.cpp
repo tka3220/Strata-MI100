@@ -1022,9 +1022,13 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
     static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return v;
 }
-// STRATA_PF_DM16 (gfx11 + CUDA sm_80+): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
+// STRATA_PF_DM16 (gfx11 + CUDA sm_80+ + MI100 gfx908): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
 inline bool pf_dm16() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr ? true : (e[0] == '1'); }();
+#else
     static const bool on = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e != nullptr && e[0] == '1'; }();
+#endif
     return on;
 }
 // STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
@@ -6316,9 +6320,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const bool dense_causal = (p0 + T <= m.cap);
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
+                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs, dense_causal);
                     {
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
@@ -6774,9 +6779,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                     m.slot_dev, m.src_dev, m.cs);
                         if (defer_shared && !shared_expert()) return false;
                         pt.mark(kPfGemmGU, cs);
+                        const bool use_dm16 = pf_dm16() && !peer_now;
                         strata::kernels::native_expert_i8(gpu_i8_L, (const unsigned long long*) blobs_d,
                                                           d_starts, d_ne, m.ids_identity, m.src_dev, ne, T * K,
-                                                          m.fr_xq, (void*) m.GU, m.Dm, m.cs);
+                                                          m.fr_xq, (void*) m.GU, m.Dm, m.cs, use_dm16);
+                        dm16_used = use_dm16;
                         stats_.experts_resident += (int64_t) ne;
                         n_order = (size_t) ne;
                     } else {

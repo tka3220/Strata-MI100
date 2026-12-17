@@ -7813,7 +7813,7 @@ void native_expert_i8_group_ids(const int32_t* ids, int64_t n, int k, int n_expe
 
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                      void* scratch, float* out, void* stream) {
+                      void* scratch, float* out, void* stream, bool dm16) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (!native_expert_i8_supported(L)) {
         std::fprintf(stderr, "native_expert_i8: gate/up type %d, down type %d at %lld x %lld is not covered\n", L.gu_type, L.d_type,
@@ -7872,42 +7872,56 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
-    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+    int gu_tm = tm, d_tm = tm;
+#if defined(STRATA_HIP_GFX906)
+    if (!tm_set) {
+        // MI100 gfx908: Q4_K (type 12) achieves 3 waves/SIMD at TM=2 (v<=80, a<=80), while Q6_K (type 14) stays 2 waves/SIMD so TM=4 wins.
+        if (L.gu_type == 12) gu_tm = 2;
+        if (L.d_type == 12) d_tm = 2;
+        else if (L.d_type == 14) d_tm = 4;
+    }
+#endif
+    const int gu_bm = gu_tm == 8 ? 128 : gu_tm == 5 ? 64 : 16 * gu_tm;
+    i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, gu_bm, tile_off);
 #if defined(STRATA_HIP_GFX906)
     const int n8_sw = i8_switch_parse(std::getenv("STRATA_I8_N8"));
     const bool use_n8 = (n8_sw == 1);   // MI100 gfx908: MFMA path (NR=false) is much faster than scalar dp4a N8 even at TM=2
 #else
-    const bool use_n8 = i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm);   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+    const bool use_n8 = i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), gu_tm);   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
 #endif
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
-             cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), use_n8, gg};
+             cap_entries / gu_bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), use_n8, gg, dm16};
     switch (L.gu_type) {
-        case 16: i8_launch<16, true>(tm, a, s); break;
-        case 17: i8_launch<17, true>(tm, a, s); break;
-        case 18: i8_launch<18, true>(tm, a, s); break;
-        case 21: i8_launch<21, true>(tm, a, s); break;
-        case 23: i8_launch<23, true>(tm, a, s); break;
-        case 19: i8_launch<19, true>(tm, a, s); break;
-        case 29: i8_launch<29, true>(tm, a, s); break;
-        case 42: i8_launch<42, true>(tm, a, s); break;
-        case 12: i8_launch<12, true>(tm, a, s); break;
-        case 13: i8_launch<13, true>(tm, a, s); break;
-        case 14: i8_launch<14, true>(tm, a, s); break;
-        case 8: i8_launch<8, true>(tm, a, s); break;
-        default: i8_launch<22, true>(tm, a, s); break;
+        case 16: i8_launch<16, true>(gu_tm, a, s); break;
+        case 17: i8_launch<17, true>(gu_tm, a, s); break;
+        case 18: i8_launch<18, true>(gu_tm, a, s); break;
+        case 21: i8_launch<21, true>(gu_tm, a, s); break;
+        case 23: i8_launch<23, true>(gu_tm, a, s); break;
+        case 19: i8_launch<19, true>(gu_tm, a, s); break;
+        case 29: i8_launch<29, true>(gu_tm, a, s); break;
+        case 42: i8_launch<42, true>(gu_tm, a, s); break;
+        case 12: i8_launch<12, true>(gu_tm, a, s); break;
+        case 13: i8_launch<13, true>(gu_tm, a, s); break;
+        case 14: i8_launch<14, true>(gu_tm, a, s); break;
+        case 8: i8_launch<8, true>(gu_tm, a, s); break;
+        default: i8_launch<22, true>(gu_tm, a, s); break;
     }
     check("native_expert_i8/gu");
-    if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
-    else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
-    else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
-    else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
+    if (d_tm != gu_tm) {
+        const int d_bm = d_tm == 8 ? 128 : d_tm == 5 ? 64 : 16 * d_tm;
+        i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, d_bm, tile_off);
+        a.tiles_ub = cap_entries / d_bm + cap_groups;
+    }
+    if (L.d_type == 20) i8_launch<20, false>(d_tm, a, s);
+    else if (L.d_type == 6) i8_launch<6, false>(d_tm, a, s);
+    else if (L.d_type == 8) i8_launch<8, false>(d_tm, a, s);
+    else if (L.d_type == 7) i8_launch<7, false>(d_tm, a, s);
 #if defined(STRATA_Q4_OPT) || defined(STRATA_HIP_GFX906)
-    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // qwen4-opt / MI100 gfx908: Q4_K down
+    else if (L.d_type == 12) i8_launch<12, false>(d_tm, a, s);   // qwen4-opt / MI100 gfx908: Q4_K down
 #endif
-    else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
-    else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
-    else i8_launch<42, false>(tm, a, s);
+    else if (L.d_type == 13) i8_launch<13, false>(d_tm, a, s);
+    else if (L.d_type == 14) i8_launch<14, false>(d_tm, a, s);
+    else i8_launch<42, false>(d_tm, a, s);
     check("native_expert_i8/down");
 }
 

@@ -84,10 +84,13 @@ template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T =
 using I8P = const I8_AS uint8_t*;
 using I8P16 = const I8_AS uint16_t*;
 using I8P32 = const I8_AS uint32_t*;
+typedef uint32_t i8_u32x4 __attribute__((ext_vector_type(4), aligned(16)));
+using I8P128 = const I8_AS i8_u32x4*;
 #define I8_GPTR(x) ((I8P) (uintptr_t) (x))
 __device__ __forceinline__ uint32_t i8_ld16(I8P p) { return *(I8P16) p; }   // 2-byte aligned only
 __device__ __forceinline__ uint32_t i8_ld8(I8P p) { return *p; }
 __device__ __forceinline__ uint32_t i8_ldw(I8P p) { return *(I8P32) p; }   // 4-byte aligned
+__device__ __forceinline__ i8_u32x4 i8_ld128(I8P p) { return *(I8P128) p; }  // 16-byte aligned
 __device__ __forceinline__ float i8_half(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 // The activation image of these kernels (the call's x rows and the H the gate/up epilogue writes): blocks of 32 values {float d; int8 q[32]}, 36 bytes (the q8_1 block's size, so the
 // tables and strides are unchanged), numbers as MMQ's quantizer (quantize_mmq_q8_1, layout D4): d_inv = 127 / amax, q = round(x * d_inv), d = 1 / d_inv, the scale kept in FP32.
@@ -173,12 +176,24 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
         const uint32_t ib = 4 * par + (of.o1 - of.o0);
         I8P b = blob + bi * BB + of.o0;
         I8P q = b + QS + 32 * (ib >> 1);   // the 32 code bytes of the sub-block pair (ib >> 1): low nibbles = sub-block 2 g, high nibbles = 2 g + 1
+#if defined(__HIPCC__)
+        if constexpr (T == 12) {
+            const i8_u32x4 q0 = i8_ld128(q);
+            const i8_u32x4 q1 = i8_ld128(q + 16);
+            const i8_u32x4 b0 = i8_ld128(b);
+            r[0] = q0[0]; r[1] = q0[1]; r[2] = q0[2]; r[3] = q0[3];
+            r[4] = q1[0]; r[5] = q1[1]; r[6] = q1[2]; r[7] = q1[3];
+            r[8] = b0[0]; r[9] = b0[1]; r[10] = b0[2]; r[11] = b0[3];
+        } else
+#endif
+        {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
-        r[8] = i8_ldw(b); r[9] = i8_ldw(b + 4); r[10] = i8_ldw(b + 8); r[11] = i8_ldw(b + 12);
-        if constexpr (T == 13) {
+            for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
+            r[8] = i8_ldw(b); r[9] = i8_ldw(b + 4); r[10] = i8_ldw(b + 8); r[11] = i8_ldw(b + 12);
+            if constexpr (T == 13) {
 #pragma unroll
-            for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(b + 16 + 4 * k);
+                for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(b + 16 + 4 * k);
+            }
         }
     } else if constexpr (T == 14) {   // Q6_K (210 bytes, 2-byte aligned: ql 128, qh 64, 16 int8 scales, d): sub-block ib = 4 h + k of the 256 values (h half, k quarter)
         const uint32_t ib = 4 * par + (of.o1 - of.o0), h = ib >> 2, k4 = ib & 3;
@@ -573,7 +588,7 @@ template <int T, bool GU, int TM, bool NR, bool GG = false>
 __global__ void __launch_bounds__(I8_NT)
 i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
-          block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
+          block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect, bool dm16 = false) {
     using SM = I8Smem<T, TM, GG>;
     constexpr int BM = SM::BM;
     extern __shared__ uint4 i8_dyn[];
@@ -950,7 +965,11 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int e = e_lo + 16 * j + m_kg * 4 + i;
-                if (e < e_hi) out[(size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 64 + m_row] = acc[j][i];
+                if (e < e_hi) {
+                    const size_t idx = (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 64 + m_row;
+                    if (dm16) reinterpret_cast<__half*>(out)[idx] = __float2half(acc[j][i]);
+                    else out[idx] = acc[j][i];
+                }
             }
         }
     }
@@ -1289,6 +1308,7 @@ struct I8Args {
     int bisect;
     bool n8 = false;     // tile codes 2-4: 8-entry slices with two weight rows per thread (see i8_kernel, NR)
     bool gg = false;     // tile codes 2-4, a big-grid format (i8_gg_type): the grid read from global memory (see I8Smem, GG; Volta)
+    bool dm16 = false;   // write FP16 down output to out (reinterpret_cast<__half*>) on gfx908
 };
 
 // what the last native_expert_i8 call asked its two launches for (the tile code, the dynamic shared memory in bytes passed as the launch's third argument, and
@@ -1317,14 +1337,14 @@ void i8_launch_tm_g(const I8Args& a, cudaStream_t s) {
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
     if (a.n8) {   // 8-entry slices (i8_n8_takes)
         if constexpr (GU)
-            i8_kernel<T, true, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+            i8_kernel<T, true, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect, false);
         else
-            i8_kernel<T, false, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+            i8_kernel<T, false, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect, a.dm16);
     } else {
         if constexpr (GU)
-            i8_kernel<T, true, TM, false, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+            i8_kernel<T, true, TM, false, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect, false);
         else
-            i8_kernel<T, false, TM, false, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+            i8_kernel<T, false, TM, false, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect, a.dm16);
     }
     i8_note_launch(GU, TM, smem);
 }

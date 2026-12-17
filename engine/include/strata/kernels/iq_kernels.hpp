@@ -145,7 +145,7 @@ constexpr size_t kI8PutRecordMax = 512;
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                      void* scratch, float* out, void* stream);
+                      void* scratch, float* out, void* stream, bool dm16 = false);
 /// true: `native_expert_grouped`'s launches before the group stride (STRATA_GROUPED_V1=1 at startup) - a block row
 /// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries.  Bitwise the same results
 /// (native_grouped_parity checks it); kept for A/B timing.  Set before graph capture; captured graphs keep theirs.
