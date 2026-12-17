@@ -5671,9 +5671,9 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         int k = (v && v[0]) ? std::atoi(v) : 4;
         return k < 0 ? 0 : (k > KU ? KU : k);
     }();
-    static const bool layer_sched = [] {
+    static const int layer_sched = [] {
         const char* v = std::getenv("STRATA_MOE_LAYER_SCHED");
-        return v && v[0] == '1';
+        return (v && v[0]) ? std::atoi(v) : 0;
     }();
     static const float bypass_top1 = [] {
         const char* v = std::getenv("STRATA_MOE_BYPASS_TOP1");
@@ -5689,13 +5689,17 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     static const bool logged = [&] {
         if (prune_th > 0.0f || bypass_top1 > 0.0f || skip_from > 0)
             std::fprintf(stderr, "strata: prefill GPU-MCU MoE control ON (th=%.3f, min_k=%d, layer_sched=%d, bypass_top1=%.3f, skip_from=%d)\n",
-                         prune_th, prune_min_k, (int) layer_sched, bypass_top1, skip_from);
+                         prune_th, prune_min_k, layer_sched, bypass_top1, skip_from);
         return true;
     }();
     (void) logged;
-    const bool protected_layer = layer_sched && layer >= 0 && (layer < 6 || layer >= 36);
+    const bool protected_layer = (layer_sched > 0) && layer >= 0 && (layer < 6 || layer >= 36);
     float eff_th = protected_layer ? 0.0f : prune_th;
     float eff_bypass = protected_layer ? 0.0f : bypass_top1;
+    if (!protected_layer && layer_sched == 2 && layer >= 0 && eff_bypass > 0.0f) {
+        const bool core_mid = (layer >= 12 && layer < 29);
+        eff_bypass = core_mid ? fminf(eff_bypass * 1.15f, 0.99f) : (eff_bypass * 0.85f);
+    }
     if (skip_from > 0 && layer >= skip_from) eff_bypass = 2.0f;
     if (n_expert == 512)
         route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, eff_th, prune_min_k, eff_bypass);
