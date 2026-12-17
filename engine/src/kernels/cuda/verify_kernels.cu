@@ -3116,7 +3116,8 @@ __device__ __forceinline__ int hip_dpp_quad_i32(int v) {
 __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ logits,
                                                        int32_t* __restrict__ ids,
                                                        float* __restrict__ weights,
-                                                       float prune_th, int prune_min_k) {
+                                                       float prune_th, int prune_min_k, float bypass_top1,
+                                                       float& out_w) {
     const int lane = (int) threadIdx.x;   // 0..31
     const float4 v0 = *reinterpret_cast<const float4*>(logits + lane * 4);
     const float4 v1 = *reinterpret_cast<const float4*>(logits + 128 + lane * 4);
@@ -3202,8 +3203,10 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
     selected_sum += hip_dpp_quad_f32<0x4e>(selected_sum);
     selected_sum += hip_swz_xor_f32<4>(selected_sum);
     selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
-    if (prune_th > 0.0f) {
+    if (prune_th > 0.0f || bypass_top1 > 0.0f) {
         const float w = (lane < 8) ? (w_raw / selected_sum) : 0.0f;
+        const float w0 = __shfl(w, 0, 32);
+        const bool bypass = (bypass_top1 > 0.0f) && (w0 < bypass_top1);
         float pref = w;
 #pragma unroll
         for (int d = 1; d < 8; d <<= 1) {
@@ -3211,7 +3214,7 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
             if (lane >= d) pref += up;
         }
         const float cum_excl = pref - w;
-        const bool keep = (lane < 8) && (lane < prune_min_k || cum_excl < prune_th);
+        const bool keep = !bypass && (lane < 8) && (prune_th <= 0.0f || lane < prune_min_k || cum_excl < prune_th);
         const float kw = keep ? w : 0.0f;
         float ksum = kw;
         ksum += hip_dpp_quad_f32<0xb1>(ksum);
@@ -3220,14 +3223,16 @@ __device__ __forceinline__ int32_t topk_256x8_hip_w32(const float* __restrict__ 
         ksum = fmaxf(ksum, 6.103515625e-5f);
         if (lane < 8) {
             sel_eid = keep ? sel_eid : -1;
+            out_w = keep ? (kw / ksum) : 0.0f;
             ids[lane] = sel_eid;
-            weights[lane] = keep ? (kw / ksum) : 0.0f;
+            weights[lane] = out_w;
         }
         return sel_eid;
     }
     if (lane < 8) {
+        out_w = w_raw / selected_sum;
         ids[lane] = sel_eid;
-        weights[lane] = w_raw / selected_sum;
+        weights[lane] = out_w;
     }
     return sel_eid;
 }
@@ -3237,8 +3242,9 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     const int32_t* __restrict__ res, const uint8_t* cache_base,
     const unsigned long long* __restrict__ slot_off, long long blob,
     int32_t* __restrict__ pl, long long capx, volatile uint32_t* plan_err,
-    float prune_th, int prune_min_k) {
+    float prune_th, int prune_min_k, float bypass_top1, int tail_cap) {
     __shared__ int32_t s_ids[512];
+    __shared__ float s_w[512];
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_grp_start[256];
     __shared__ int32_t s_bin_cnt[64];
@@ -3254,21 +3260,65 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_hip_w64_kernel(
     if (tid == 0) s_err = 0;
 
     for (int tk = warp; tk < n_tok; tk += 16) {
+        float w_out = 0.0f;
         const int32_t sel_eid = topk_256x8_hip_w32(logits + (size_t) tk * 256u, ids + (size_t) tk * 8u, weights + (size_t) tk * 8u,
-                                                   prune_th, prune_min_k);
-        if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
+                                                   prune_th, prune_min_k, bypass_top1, w_out);
+        if (lane < 8) {
+            s_ids[tk * 8 + lane] = sel_eid;
+            s_w[tk * 8 + lane] = w_out;
+        }
     }
     __syncthreads();
 
     const int n = n_tok * 8;
     int32_t eid = -1;
     int32_t rank_in_grp = 0;
-    if (tid < n) {
-        eid = s_ids[tid];
-        if (eid >= 0) {
-            const int32_t slot = (eid < 256) ? res[eid] : -1;
-            if (slot < 0) s_err = 1;
-            else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+    if (tail_cap > 0) {
+        // Tail-latency load-balanced pruning: phase 1 always keeps top-2 ranks (0..1);
+        // phase 2 drops rank >= 2 assignments that would push an expert bin above tail_cap.
+        if (tid < n) {
+            eid = s_ids[tid];
+            if (eid >= 0) {
+                const int32_t slot = (eid < 256) ? res[eid] : -1;
+                if (slot < 0) s_err = 1;
+                else if ((tid & 7) < 2) rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+            }
+        }
+        __syncthreads();
+        if (tid < n && eid >= 0 && (tid & 7) >= 2) {
+            int cur = s_cnt[eid];
+            bool kept = false;
+            while (cur < tail_cap) {
+                int prev = atomicCAS(&s_cnt[eid], cur, cur + 1);
+                if (prev == cur) { rank_in_grp = cur; kept = true; break; }
+                cur = prev;
+            }
+            if (!kept) {
+                eid = -1;
+                s_ids[tid] = -1;
+                s_w[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+        for (int tk = warp; tk < n_tok; tk += 16) {
+            const float kw = (lane < 8) ? s_w[tk * 8 + lane] : 0.0f;
+            float ksum = kw;
+            ksum += hip_dpp_quad_f32<0xb1>(ksum);
+            ksum += hip_dpp_quad_f32<0x4e>(ksum);
+            ksum += hip_swz_xor_f32<4>(ksum);
+            if (lane < 8) {
+                ids[tk * 8 + lane] = s_ids[tk * 8 + lane];
+                weights[tk * 8 + lane] = (ksum > 0.0f && kw > 0.0f) ? (kw / ksum) : 0.0f;
+            }
+        }
+    } else {
+        if (tid < n) {
+            eid = s_ids[tid];
+            if (eid >= 0) {
+                const int32_t slot = (eid < 256) ? res[eid] : -1;
+                if (slot < 0) s_err = 1;
+                else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+            }
         }
     }
     __syncthreads();
@@ -4641,7 +4691,7 @@ bool route_and_plan_256x8_supported() { return true; }
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
-                          long long capx, void* stream, uint32_t* plan_err) {
+                          long long capx, void* stream, uint32_t* plan_err, int layer) {
     static const float prune_th = [] {
         const char* v = std::getenv("STRATA_MOE_PRUNE_TH");
         if (!v || !v[0]) return 0.0f;
@@ -4651,17 +4701,46 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     static const int prune_min_k = [] {
         const char* v = std::getenv("STRATA_MOE_PRUNE_MIN_K");
         int k = (v && v[0]) ? std::atoi(v) : 4;
-        return k < 1 ? 1 : (k > 8 ? 8 : k);
+        return k < 0 ? 0 : (k > 8 ? 8 : k);
+    }();
+    static const bool layer_sched = [] {
+        const char* v = std::getenv("STRATA_MOE_LAYER_SCHED");
+        return v && v[0] == '1';
+    }();
+    static const float bypass_top1 = [] {
+        const char* v = std::getenv("STRATA_MOE_BYPASS_TOP1");
+        if (!v || !v[0]) return 0.0f;
+        float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f <= 1.0f) ? f : 0.0f;
+    }();
+    static const int tail_cap = [] {
+        const char* v = std::getenv("STRATA_MOE_TAIL_CAP");
+        int c = (v && v[0]) ? std::atoi(v) : 0;
+        return c > 0 ? c : 0;
+    }();
+    static const int skip_from = [] {
+        const char* v = std::getenv("STRATA_MOE_SKIP_FROM");
+        int s = (v && v[0]) ? std::atoi(v) : 0;
+        return s > 0 ? s : 0;
     }();
     static const bool logged = [&] {
-        if (prune_th > 0.0f)
-            std::fprintf(stderr, "strata: decode dynamic MoE top-k pruning ON (th=%.3f, min_k=%d)\n", prune_th, prune_min_k);
+        if (prune_th > 0.0f || bypass_top1 > 0.0f || tail_cap > 0 || skip_from > 0)
+            std::fprintf(stderr, "strata: decode GPU-MCU MoE control ON (th=%.3f, min_k=%d, layer_sched=%d, bypass_top1=%.3f, tail_cap=%d, skip_from=%d)\n",
+                         prune_th, prune_min_k, (int) layer_sched, bypass_top1, tail_cap, skip_from);
         return true;
     }();
     (void) logged;
+    const bool protected_layer = layer_sched && layer >= 0 && (layer < 6 || layer >= 36);
+    float eff_th = protected_layer ? 0.0f : prune_th;
+    float eff_bypass = protected_layer ? 0.0f : bypass_top1;
+    int eff_tail = protected_layer ? 0 : tail_cap;
+    if (skip_from > 0 && layer >= skip_from) {
+        eff_bypass = 2.0f;   // force k=0 (Shared-Expert-Only Early-Exit on late layers)
+        eff_tail = 0;
+    }
     route_and_plan_256x8_hip_w64_kernel<<<dim3(1), dim3(32, 16), 0, (cudaStream_t) stream>>>(
         logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err,
-        prune_th, prune_min_k);
+        eff_th, prune_min_k, eff_bypass, eff_tail);
     check("route_and_plan_256x8_hip");
 }
 #else

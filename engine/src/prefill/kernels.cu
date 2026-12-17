@@ -3612,7 +3612,7 @@ static bool gdn_norm_warp_ok() {
 // ---------------------------------------------------------------- MoE
 template <int REG>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T, float prune_th, int prune_min_k) {
+                             int64_t T, float prune_th, int prune_min_k, float bypass_top1) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -3654,8 +3654,10 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         if (rank == lane) { selected = best; sel_id = ex; }
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (prune_th > 0.0f) {
+    if (prune_th > 0.0f || bypass_top1 > 0.0f) {
         const float w = (lane < KU) ? (selected / selected_sum) : 0.0f;
+        const float w0 = __shfl_sync(0xffffffffu, w, 0);
+        const bool bypass = (bypass_top1 > 0.0f) && (w0 < bypass_top1);
         float pref = w;
 #pragma unroll
         for (int d = 1; d < 16; d <<= 1) {
@@ -3663,7 +3665,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             if (lane >= d) pref += up;
         }
         const float cum_excl = pref - w;
-        const bool keep = (lane < KU) && (lane < prune_min_k || cum_excl < prune_th);
+        const bool keep = !bypass && (lane < KU) && (prune_th <= 0.0f || lane < prune_min_k || cum_excl < prune_th);
         const float kw = keep ? w : 0.0f;
         const float ksum = fmaxf(warp_sum(kw), 6.103515625e-5f);
         if (lane < KU) {
@@ -5657,7 +5659,7 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int layer) {
     static const float prune_th = [] {
         const char* v = std::getenv("STRATA_MOE_PRUNE_TH");
         if (!v || !v[0]) return 0.0f;
@@ -5667,18 +5669,38 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     static const int prune_min_k = [] {
         const char* v = std::getenv("STRATA_MOE_PRUNE_MIN_K");
         int k = (v && v[0]) ? std::atoi(v) : 4;
-        return k < 1 ? 1 : (k > KU ? KU : k);
+        return k < 0 ? 0 : (k > KU ? KU : k);
+    }();
+    static const bool layer_sched = [] {
+        const char* v = std::getenv("STRATA_MOE_LAYER_SCHED");
+        return v && v[0] == '1';
+    }();
+    static const float bypass_top1 = [] {
+        const char* v = std::getenv("STRATA_MOE_BYPASS_TOP1");
+        if (!v || !v[0]) return 0.0f;
+        float f = std::strtof(v, nullptr);
+        return (f > 0.0f && f <= 1.0f) ? f : 0.0f;
+    }();
+    static const int skip_from = [] {
+        const char* v = std::getenv("STRATA_MOE_SKIP_FROM");
+        int s = (v && v[0]) ? std::atoi(v) : 0;
+        return s > 0 ? s : 0;
     }();
     static const bool logged = [&] {
-        if (prune_th > 0.0f)
-            std::fprintf(stderr, "strata: prefill dynamic MoE top-k pruning ON (th=%.3f, min_k=%d)\n", prune_th, prune_min_k);
+        if (prune_th > 0.0f || bypass_top1 > 0.0f || skip_from > 0)
+            std::fprintf(stderr, "strata: prefill GPU-MCU MoE control ON (th=%.3f, min_k=%d, layer_sched=%d, bypass_top1=%.3f, skip_from=%d)\n",
+                         prune_th, prune_min_k, (int) layer_sched, bypass_top1, skip_from);
         return true;
     }();
     (void) logged;
+    const bool protected_layer = layer_sched && layer >= 0 && (layer < 6 || layer >= 36);
+    float eff_th = protected_layer ? 0.0f : prune_th;
+    float eff_bypass = protected_layer ? 0.0f : bypass_top1;
+    if (skip_from > 0 && layer >= skip_from) eff_bypass = 2.0f;
     if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, prune_th, prune_min_k);
+        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, eff_th, prune_min_k, eff_bypass);
     else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, prune_th, prune_min_k);
+        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, eff_th, prune_min_k, eff_bypass);
     else
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
     check("route");

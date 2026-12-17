@@ -3742,7 +3742,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
-                                             (long long) max_t_ * K, cs, m_plan_err_);
+                                             (long long) max_t_ * K, cs, m_plan_err_, (int) l);
                         plan_fused = true;
                     } else {
 #ifdef STRATA_Q4_OPT

@@ -189,7 +189,7 @@ bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
-                          long long capx, void* stream, uint32_t* plan_err = nullptr);
+                          long long capx, void* stream, uint32_t* plan_err = nullptr, int layer = -1);
 /// Opt-in single-launch 65-CTA fused BF16 router GEMV (+ optional shared-expert gate aux CTA) + top-8 (+ optional
 /// all-resident deterministic plan) for N=2048, NE=256, K=8, n_tok in {1, 5, 6, 7, 8} (STRATA_ROUTER_FUSED=1).
 /// `ctr` is a zero-initialized device word (reset to 0 by the last CTA on every launch). CUDA sm_70+ only.
